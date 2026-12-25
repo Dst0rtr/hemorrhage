@@ -1,0 +1,152 @@
+/// Entry point: the windowed game, and `--replay`, which plays a recorded input log with no window.
+namespace hem
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { hem.sdl.Sdl, std.tasks.PoolTasks } {
+        hem.sdl.Sdl.set_main_ready()
+        try {
+            match std.sys.Env.arg(0) {
+                .Some("--replay") => hem.tools.replay(asset_dir()?)?
+                .Some("--film") => hem.tools.film(asset_dir()?)?
+                .Some("--smoke") => play(std.num.parse_u64(std.sys.Env.arg(1) ?? "5") ?? 5)?
+                .Some("--sounds") => hem.tools.sounds(std.sys.Env.arg(1) ?? "out/sounds")?
+                .Some("--glyphs") => hem.tools.glyphs(std.sys.Env.arg(1) ?? "out/glyphs.png")?
+                _ => play(0)?
+            }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("hemorrhage: $e")
+                1
+            }
+        }
+    }
+}
+
+pub fn boot(flags: u32) needs { hem.sdl.Sdl } fails { hem.gpu.GpuError } {
+    if !hem.sdl.Sdl.init(flags) { fail hem.gpu.GpuError { what: "could not start SDL: ${hem.sdl.error()}" } }
+}
+
+/// The shader folder: beside the program, one level up, or in the working directory.
+priv fn asset_dir() -> str needs { hem.sdl.Sdl, std.sys.Fs } fails { hem.gpu.GpuError } {
+    let base = match hem.sdl.Sdl.base_path() {
+        .Some(p) => p.to_str() ?? ""
+        .None => ""
+    }
+    for d in ["${base}shaders", "${base}../shaders", "shaders"] {
+        let found = try { std.sys.Fs.stat("$d/ui.vert.txt")?; true } catch { _ => false }
+        if found { return d.clone() }
+    }
+    fail hem.gpu.GpuError { what: "the shaders folder is missing" }
+}
+
+/// Runs the game. `smoke` seconds of automatic mashing, or 0 to hand over the controls.
+priv fn play(smoke: u64) needs { hem.sdl.Sdl, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { hem.gpu.GpuError } {
+    boot(hem.sdl.INIT_VIDEO | hem.sdl.INIT_AUDIO | hem.sdl.INIT_GAMEPAD)?
+    let win = hem.sdl.Sdl.create_window(c"Hemorrhage", 1440, 900, hem.sdl.WINDOW_RESIZABLE | hem.sdl.WINDOW_HIGH_PIXEL_DENSITY)
+    if win == 0 { fail hem.gpu.GpuError { what: "could not open a window: ${hem.sdl.error()}" } }
+    let d = hem.gpu.open(win)?
+    let font = hem.font.build()
+    let level = hem.sim.yard()
+    let r = hem.render.new(d, asset_dir()?, d.swap_fmt, font, level)?
+    let s = hem.stage.Stage.new(move level, move font)
+    let mix = hem.snd.Mixer.new()
+    let audio = hem.sdl.Sdl.open_audio(0xFFFFFFFF, hem.sdl.AudioSpec { format: 0x8120, channels: 2, freq: 48000 }, 0, 0)
+    // a machine with no speakers can still play
+    if audio == 0 { std.sys.Stdio.eprintln("no sound: ${hem.sdl.error()}") } else { let _ = hem.sdl.Sdl.resume_audio(audio) }
+    let c = hem.controls.Controls.new()
+    let _ = hem.sdl.Sdl.set_relative_mouse(win, true)
+    let full = false
+    let paused = false
+    let last = hem.sdl.Sdl.ticks_ns()
+    let start = last
+    let acc: f32 = 0.0
+    let frames: u64 = 0
+    let worst: f32 = 0.0
+    let fed: u64 = 0
+    let gaps: u64 = 0
+    // sound kept in hand: 50 ms, and more only on a machine that proves it needs it
+    let deep: i32 = 2400
+    while !c.quit {
+        c.poll()
+        // losing focus always pauses; only the player un-pauses
+        let was = paused
+        if c.lost_focus && smoke == 0 { paused = true } else if c.pause { paused = !paused }
+        if paused != was {
+            s.w.p.buf = 0
+            c.hush()
+            let _ = hem.sdl.Sdl.set_relative_mouse(win, !paused)
+        }
+        if c.digit != 0 {
+            s.wear_look(c.digit)
+            c.digit = 0
+        }
+        c.pause = false
+        c.lost_focus = false
+        if c.leave && paused { break }
+        c.leave = false
+        if c.fullscreen {
+            full = !full
+            let _ = hem.sdl.Sdl.set_fullscreen(win, full)
+            c.fullscreen = false
+        }
+        let now = hem.sdl.Sdl.ticks_ns()
+        let real = (now - last).to_f32() / 1000000000.0
+        let dt = std.f32.min(0.1, real)
+        last = now
+        if frames > 30 && !paused { r.pace(real) }
+        if frames > 30 { worst = std.f32.max(worst, real) }
+        if paused {
+            c.hush()
+        } else {
+            acc += dt
+            while acc >= hem.sim.DT {
+                acc -= hem.sim.DT
+                let inp = c.take()
+                if smoke > 0 { inp = hem.sim.mash(7, s.w.tick) }
+                s.tick(inp)
+                mix.hear(s.w)
+                c.feel(s.w.events)
+            }
+        }
+        if audio != 0 {
+            let queued = hem.sdl.Sdl.queued_audio(audio) / 8
+            if queued == 0 && frames > 30 {
+                gaps += 1
+                deep = std.num.min(6000, deep + 900)
+            }
+            if queued < deep {
+                mix.render((deep - queued).to_u64())
+                let _ = hem.sdl.Sdl.put_audio(audio, mix.out, (mix.out.len() * 4).to_i32())
+                fed += mix.out.len() / 2
+            }
+        }
+        let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+        if cmd == 0 { fail hem.gpu.GpuError { what: "the GPU stopped answering: ${hem.sdl.error()}" } }
+        let tex: u64 = 0
+        let w: u32 = 0
+        let h: u32 = 0
+        let got = hem.sdl.Sdl.wait_swapchain(cmd, win, mut tex, mut w, mut h)
+        if !got || tex == 0 || w < 16 || h < 16 {
+            let _ = hem.sdl.Sdl.submit(cmd)
+            hem.sdl.Sdl.delay_ns(8000000)
+            continue
+        }
+        let v = s.compose(acc / hem.sim.DT, w, h, c.pad)
+        if paused { hem.hud.paused(mut s.ui) }
+        r.frame(cmd, tex, w, h, v, s.scene, s.ui.q)?
+        let _ = hem.sdl.Sdl.submit(cmd)
+        frames += 1
+        if smoke > 0 && now - start > smoke * 1000000000 {
+            let secs = (now - start).to_f32() / 1000000000.0
+            std.sys.Stdio.eprintln("smoke: ${w}x$h, ${frames.to_f32() / secs} fps, worst frame ${worst * 1000.0} ms, ${s.w.tick} ticks, $fed sound frames with $gaps gaps, peak ${mix.peak}, drawn at ${r.quality} size")
+            break
+        }
+    }
+    if audio != 0 { hem.sdl.Sdl.destroy_audio(audio) }
+    let _ = hem.sdl.Sdl.wait_idle(d.dev)
+    hem.sdl.Sdl.release_window(d.dev, win)
+    hem.sdl.Sdl.destroy_device(d.dev)
+    hem.sdl.Sdl.destroy_window(win)
+    hem.sdl.Sdl.quit()
+}

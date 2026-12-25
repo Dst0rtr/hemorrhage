@@ -1,0 +1,222 @@
+/// Keyboard, mouse and gamepad, folded into one simulation input per tick.
+namespace hem.controls
+
+const EV: u64 = 16
+
+pub struct Controls {
+    ev: Vec<u64>
+    held: u32 = 0
+    /// Presses since the last tick, so a tap shorter than a tick still counts.
+    tapped: u32 = 0
+    up: bool = false
+    down: bool = false
+    left: bool = false
+    right: bool = false
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    gamepad: u64 = 0
+    /// Which device `gamepad` is; events from any other are ignored.
+    pad_id: u32 = 0
+    /// Clicking the left stick runs until the stick is let go.
+    sprint: bool = false
+    pub pad: hem.hud.Pad = .Keys
+    pub quit: bool = false
+    pub pause: bool = false
+    pub fullscreen: bool = false
+    pub lost_focus: bool = false
+    pub leave: bool = false
+    pub sens: f32 = 1.0
+    /// Number key just pressed, for trying looks on: 1-9, or 0 for none.
+    pub digit: u32 = 0
+    /// The weapon a pad's d-pad last asked for.
+    pad_arm: u32 = 0
+}
+
+pub fn Controls.new() -> Controls { Controls { ev: Vec.filled(EV, 0) } }
+
+priv fn at(ev: [u64], off: u64, bits: u64) -> u32 { ((ev[off / 8] >> (off % 8 * 8)) & ((1u64 << bits) - 1)).to_u32() }
+
+priv fn key_bit(sc: u32) -> u32 {
+    match sc {
+        44 => hem.sim.B_DODGE
+        225 | 229 => hem.sim.B_RUN
+        6 | 43 => hem.sim.B_TRANSFORM
+        9 => hem.sim.B_GUN
+        21 => hem.sim.B_HEAL
+        8 => hem.sim.B_USE
+        20 => hem.sim.B_LOCK
+        _ => 0
+    }
+}
+
+priv fn Controls.set(mut c: Controls, bit: u32, on: bool) {
+    if on {
+        c.held |= bit
+        c.tapped |= bit
+    } else if c.held & bit != 0 { c.held ^= bit }
+}
+
+/// Forgets presses and mouse travel, but keeps track of what is still held.
+pub fn Controls.hush(mut c: Controls) {
+    c.tapped = 0
+    c.dx = 0.0
+    c.dy = 0.0
+}
+
+/// Lets go of everything, as when the window loses focus.
+pub fn Controls.release(mut c: Controls) {
+    c.held = 0
+    c.tapped = 0
+    c.up = false
+    c.down = false
+    c.left = false
+    c.right = false
+}
+
+pub fn Controls.poll(mut c: Controls) needs { hem.sdl.Sdl } {
+    while hem.sdl.Sdl.poll_event(mut c.ev) {
+        let kind = at(c.ev, 0, 32)
+        if kind == hem.sdl.EV_QUIT {
+            c.quit = true
+        } else if kind == hem.sdl.EV_FOCUS_LOST {
+            c.lost_focus = true
+            c.release()
+        } else if kind == hem.sdl.EV_KEY_DOWN || kind == hem.sdl.EV_KEY_UP {
+            if at(c.ev, 37, 8) != 0 { continue }
+            let sc = at(c.ev, 24, 32)
+            let on = at(c.ev, 36, 8) != 0
+            c.pad = .Keys
+            match sc {
+                26 | 82 => { c.up = on }
+                22 | 81 => { c.down = on }
+                4 | 80 => { c.left = on }
+                7 | 79 => { c.right = on }
+                41 => { if on { c.pause = true } }
+                68 => { if on { c.fullscreen = true } }
+                27 => { if on { c.leave = true } }
+                _ => {
+                    if on && sc >= 30 && sc <= 38 {
+                        c.digit = sc - 29
+                        if c.digit <= 4 { c.pad_arm = c.digit - 1 }
+                    }
+                    c.set(key_bit(sc), on)
+                }
+            }
+        } else if kind == hem.sdl.EV_MOUSE_MOTION {
+            c.dx += f32.from_bits(at(c.ev, 36, 32))
+            c.dy += f32.from_bits(at(c.ev, 40, 32))
+        } else if kind == hem.sdl.EV_MOUSE_DOWN || kind == hem.sdl.EV_MOUSE_UP {
+            c.pad = .Keys
+            let bit = match at(c.ev, 24, 8) {
+                1 => hem.sim.B_LIGHT
+                2 => hem.sim.B_LOCK
+                3 => hem.sim.B_HEAVY
+                4 => hem.sim.B_GUN
+                5 => hem.sim.B_TRANSFORM
+                _ => 0
+            }
+            c.set(bit, at(c.ev, 25, 8) != 0)
+        } else if kind == hem.sdl.EV_PAD_ADDED {
+            if c.gamepad == 0 {
+                c.pad_id = at(c.ev, 16, 32)
+                c.gamepad = hem.sdl.Sdl.open_gamepad(c.pad_id)
+            }
+        } else if kind == hem.sdl.EV_PAD_REMOVED {
+            if c.gamepad != 0 && at(c.ev, 16, 32) == c.pad_id {
+                hem.sdl.Sdl.close_gamepad(c.gamepad)
+                c.gamepad = 0
+                c.release()
+                c.pad = .Keys
+            }
+        } else if kind == hem.sdl.EV_PAD_AXIS {
+            if at(c.ev, 16, 32) != c.pad_id { continue }
+            // triggers count as buttons; the gap between the two thresholds stops chatter
+            let pull = at(c.ev, 24, 16)
+            let bit = match at(c.ev, 20, 8) {
+                4 => hem.sim.B_GUN
+                5 => hem.sim.B_HEAVY
+                _ => 0
+            }
+            if bit == 0 || pull > 0x7FFF { continue }
+            if pull > 11000 && c.held & bit == 0 { c.set(bit, true) } else if pull < 7000 { c.set(bit, false) }
+        } else if kind == hem.sdl.EV_PAD_DOWN || kind == hem.sdl.EV_PAD_UP {
+            if at(c.ev, 16, 32) != c.pad_id { continue }
+            let on = at(c.ev, 21, 8) != 0
+            let t = if c.gamepad != 0 { hem.sdl.Sdl.pad_type(c.gamepad) } else { 0 }
+            c.pad = if t >= 4 && t <= 6 { .Shapes } else { .Letters }
+            match at(c.ev, 20, 8) {
+                0 => c.set(hem.sim.B_USE, on)
+                // tap to dodge, keep holding to run
+                1 => c.set(hem.sim.B_DODGE | hem.sim.B_RUN, on)
+                2 => c.set(hem.sim.B_HEAL, on)
+                3 => c.set(hem.sim.B_HEAL, on)
+                6 => { if on { c.pause = true } }
+                7 => { if on { c.sprint = true } }
+                8 => c.set(hem.sim.B_LOCK, on)
+                9 => c.set(hem.sim.B_TRANSFORM, on)
+                10 => c.set(hem.sim.B_LIGHT, on)
+                // left and right on the d-pad go through the weapons
+                13 | 14 => {
+                    if on {
+                        c.pad_arm = (c.pad_arm + (if at(c.ev, 20, 8) == 14 { 1u32 } else { 3 })) % 4
+                        c.digit = c.pad_arm + 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Controls.axis(c: Controls, i: i32) -> f32 needs { hem.sdl.Sdl } { hem.sdl.Sdl.pad_axis(c.gamepad, i).to_f32() / 32767.0 }
+
+/// The input for the next tick. Mouse travel is handed over once.
+pub fn Controls.take(mut c: Controls) -> hem.sim.Input needs { hem.sdl.Sdl } {
+    let i = hem.sim.Input { held: c.held | c.tapped, pressed: c.tapped, lx: c.dx * 0.0022 * c.sens, ly: c.dy * 0.0022 * c.sens }
+    c.tapped = 0
+    c.dx = 0.0
+    c.dy = 0.0
+    if c.right { i.mx += 1.0 }
+    if c.left { i.mx -= 1.0 }
+    if c.up { i.my += 1.0 }
+    if c.down { i.my -= 1.0 }
+    if c.gamepad != 0 {
+        let (x, y) = dead(c.axis(0), -c.axis(1), 0.16)
+        if x != 0.0 || y != 0.0 {
+            i.mx = x
+            i.my = y
+            if c.sprint { i.held |= hem.sim.B_RUN }
+        } else { c.sprint = false }
+        let (rx, ry) = dead(c.axis(2), c.axis(3), 0.12)
+        // squared, so small tilts aim finely
+        let r = std.f32.sqrt(rx * rx + ry * ry)
+        i.lx += rx * r * 3.4 * hem.sim.DT * c.sens
+        i.ly += ry * r * 2.2 * hem.sim.DT * c.sens
+    }
+    i
+}
+
+priv fn dead(x: f32, y: f32, zone: f32) -> (f32, f32) {
+    let n = std.f32.sqrt(x * x + y * y)
+    if n < zone { return (0.0, 0.0) }
+    let k = std.f32.min(1.0, (n - zone) / (0.96 - zone)) / n
+    (x * k, y * k)
+}
+
+/// Rumble for the hits that deserve it.
+pub fn Controls.feel(c: Controls, events: [hem.sim.Event]) needs { hem.sdl.Sdl } {
+    if c.gamepad == 0 || c.pad == .Keys { return }
+    for e in events {
+        let (lo, hi, ms): (u16, u16, u32) = match e.kind {
+            .Hit => (9000, 14000, 70)
+            .HitHeavy => (30000, 22000, 130)
+            .Hurt => (34000, 20000, 160)
+            .HurtHeavy | .Die => (60000, 40000, 320)
+            .Parry => (20000, 60000, 180)
+            .Shot => (24000, 12000, 80)
+            .Gore | .GoreOut => (60000, 50000, 220)
+            _ => (0, 0, 0)
+        }
+        if ms > 0 { let _ = hem.sdl.Sdl.pad_rumble(c.gamepad, lo, hi, ms) }
+    }
+}

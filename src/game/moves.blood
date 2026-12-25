@@ -1,0 +1,44 @@
+/// Attack tables: the numbers that decide how the fighting feels.
+namespace hem.sim
+
+pub const M_FAST1: u64 = 0
+pub const M_FAST_HEAVY: u64 = 4
+pub const M_LONG1: u64 = 5
+pub const M_LONG_HEAVY: u64 = 8
+pub const M_TO_LONG: u64 = 9
+pub const M_TO_FAST: u64 = 10
+pub const M_DASH: u64 = 11
+pub const M_LEAP: u64 = 12
+
+const PLAYER_MOVES: [Move; 13] = [
+    // Folded saw: quick, short, four hits
+    Move { wind: 0.15, act: 0.07, rec: 0.27, chain: 0.29, dmg: 32.0, poise: 18.0, stam: 13.0, reach: 2.15, arc: 1.7, lunge: 0.75, stop: 0.050 }
+    Move { wind: 0.13, act: 0.07, rec: 0.28, chain: 0.28, dmg: 32.0, poise: 18.0, stam: 13.0, reach: 2.15, arc: 1.7, lunge: 0.65, stop: 0.050 }
+    Move { wind: 0.16, act: 0.07, rec: 0.30, chain: 0.32, dmg: 36.0, poise: 20.0, stam: 14.0, reach: 2.20, arc: 1.5, lunge: 0.75, stop: 0.055 }
+    Move { wind: 0.25, act: 0.08, rec: 0.42, chain: 0.50, dmg: 50.0, poise: 32.0, stam: 17.0, reach: 2.30, arc: 1.2, lunge: 1.00, stop: 0.090, push: 2.2 }
+    Move { wind: 0.36, act: 0.08, rec: 0.42, chain: 0.60, dmg: 62.0, poise: 48.0, stam: 20.0, reach: 2.40, arc: 1.1, lunge: 1.10, stop: 0.100, push: 2.4 }
+    // Unfolded cleaver: slow, long, wide
+    Move { wind: 0.26, act: 0.10, rec: 0.36, chain: 0.47, dmg: 46.0, poise: 40.0, stam: 17.0, reach: 3.10, arc: 2.7, lunge: 0.55, stop: 0.070, push: 1.8 }
+    Move { wind: 0.25, act: 0.10, rec: 0.38, chain: 0.47, dmg: 46.0, poise: 40.0, stam: 17.0, reach: 3.10, arc: 2.7, lunge: 0.55, stop: 0.070, push: 1.8 }
+    Move { wind: 0.36, act: 0.09, rec: 0.50, chain: 0.64, dmg: 68.0, poise: 50.0, stam: 21.0, reach: 3.30, arc: 0.9, lunge: 0.80, stop: 0.110, push: 2.8 }
+    Move { wind: 0.52, act: 0.12, rec: 0.56, chain: 0.86, dmg: 80.0, poise: 80.0, stam: 36.0, reach: 3.15, arc: 2.9, lunge: 0.90, stop: 0.130, push: 4.0 }
+    // Transform attacks: the reward for changing form mid-combo
+    Move { wind: 0.19, act: 0.09, rec: 0.32, chain: 0.38, dmg: 52.0, poise: 46.0, stam: 14.0, reach: 3.10, arc: 2.2, lunge: 0.70, stop: 0.085, push: 2.0 }
+    Move { wind: 0.17, act: 0.08, rec: 0.28, chain: 0.34, dmg: 44.0, poise: 42.0, stam: 12.0, reach: 2.40, arc: 1.6, lunge: 1.00, stop: 0.075, push: 1.6 }
+    // Out of a dodge, and out of a run
+    Move { wind: 0.10, act: 0.07, rec: 0.27, chain: 0.27, dmg: 34.0, poise: 20.0, stam: 11.0, reach: 2.40, arc: 1.0, lunge: 1.50, stop: 0.055 }
+    Move { wind: 0.24, act: 0.09, rec: 0.42, chain: 0.50, dmg: 58.0, poise: 42.0, stam: 18.0, reach: 2.50, arc: 1.3, lunge: 2.60, stop: 0.100, push: 2.6 }
+]
+
+/// Villager: an overhead chop, a two-part swing, and a running lunge.
+const FOE_MOVES: [Move; 4] = [
+    Move { wind: 0.74, act: 0.10, rec: 0.78, chain: 9.0, dmg: 30.0, poise: 0.0, reach: 2.25, arc: 0.9, lunge: 1.10, push: 3.0, parry: 0.42, track: 0.56 }
+    Move { wind: 0.68, act: 0.10, rec: 0.10, chain: 0.80, dmg: 20.0, poise: 0.0, reach: 2.10, arc: 1.9, lunge: 0.70, push: 1.5, parry: 0.34, track: 0.46 }
+    Move { wind: 0.50, act: 0.10, rec: 0.80, chain: 9.0, dmg: 28.0, poise: 0.0, reach: 2.20, arc: 1.9, lunge: 0.90, push: 2.0, parry: 0.18, track: 0.34 }
+    Move { wind: 0.86, act: 0.16, rec: 1.00, chain: 9.0, dmg: 36.0, poise: 0.0, reach: 2.10, arc: 0.8, lunge: 3.80, push: 4.0, heavy: true, parry: 0.52, track: 0.70 }
+]
+
+pub fn player_move(i: u64) -> Move { PLAYER_MOVES[i] }
+pub fn foe_move(i: u64) -> Move { FOE_MOVES[i] }
+pub fn Move.total(m: Move) -> f32 { m.wind + m.act + m.rec }
+pub fn is_heavy(i: u64) -> bool { i == M_FAST_HEAVY || i == M_LONG_HEAVY }

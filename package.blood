@@ -1,0 +1,16 @@
+/// `hemorrhage`: a short 3D gothic action game. SDL3 is the only native library; it is reached
+/// solely through `hem.sdl.Sdl`, so the compiler rejects game code that tries to touch the platform.
+Package {
+    name: "hemorrhage"
+    version: "0.1.0"
+    entry: "hem.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["SDL_*", "_fltused"]
+        common: Link { libs: ["SDL3"], lib_dirs: ["native/lib"] }
+    }
+}

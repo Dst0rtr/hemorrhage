@@ -1,0 +1,115 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 o_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 i_uv [[user(locn0)]];
+    float4 i_col [[user(locn1)]];
+    float4 i_param [[user(locn2)]];
+};
+
+static inline __attribute__((always_inline))
+float h11(thread const float& x)
+{
+    return fract(sin(x * 12.98980045318603515625) * 43758.546875);
+}
+
+static inline __attribute__((always_inline))
+void drawn(thread const float& d, thread float4& o_color)
+{
+    float w = fwidth(d) + 0.0040000001899898052215576171875;
+    float3 c = mix(float3(0.0040000001899898052215576171875), float3(0.62000000476837158203125, 0.01200000010430812835693359375, 0.0199999995529651641845703125), float3(smoothstep(0.23999999463558197021484375 - w, 0.23999999463558197021484375 + w, d)));
+    c = mix(c, float3(3.0, 2.599999904632568359375, 2.099999904632568359375), float3(smoothstep(0.660000026226043701171875 - w, 0.660000026226043701171875 + w, d)));
+    float a = smoothstep(0.0, w, d);
+    o_color = float4(c * a, a);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    if (in.i_param.y > 2.5)
+    {
+        float l = in.i_uv.y + 0.5;
+        float s = abs(in.i_uv.x) * 2.0;
+        float side = (in.i_uv.x < 0.0) ? 0.0 : 7.0;
+        float t = (l * 4.0) + in.i_param.z;
+        float f = fract(t);
+        float param = floor(t) + side;
+        float edge = (((0.3499999940395355224609375 + (0.64999997615814208984375 * h11(param))) * f) * (1.0 - (l * 0.550000011920928955078125))) + ((0.300000011920928955078125 * (1.0 - l)) * smoothstep(0.0, 0.07999999821186065673828125, l));
+        float param_1 = fast::min((edge - s) * 1.60000002384185791015625, (1.0 - l) * 6.0);
+        drawn(param_1, out.o_color);
+        return out;
+    }
+    if (in.i_param.y > 1.5)
+    {
+        float param_2 = 1.0 - (abs(in.i_uv.x) * 2.0);
+        drawn(param_2, out.o_color);
+        return out;
+    }
+    bool _179 = in.i_param.w > 0.5;
+    bool _185;
+    if (_179)
+    {
+        _185 = in.i_param.y < 0.5;
+    }
+    else
+    {
+        _185 = _179;
+    }
+    if (_185)
+    {
+        float r = length(in.i_uv) * 2.0;
+        float t_1 = ((precise::atan2(in.i_uv.y, in.i_uv.x) / 6.2831897735595703125) + 0.5) * 9.0;
+        float c = floor(t_1);
+        float param_3 = c + in.i_param.z;
+        float param_4 = (mix(0.300000011920928955078125, 0.550000011920928955078125 + (0.4199999868869781494140625 * h11(param_3)), powr(1.0 - (abs(fract(t_1) - 0.5) * 2.0), 1.60000002384185791015625)) - r) * 1.89999997615814208984375;
+        drawn(param_4, out.o_color);
+        return out;
+    }
+    bool _232 = in.i_param.z > 0.5;
+    bool _238;
+    if (_232)
+    {
+        _238 = in.i_param.y < 0.5;
+    }
+    else
+    {
+        _238 = _232;
+    }
+    float a;
+    if (_238)
+    {
+        float r_1 = length(in.i_uv) * 2.0;
+        float t_2 = ((precise::atan2(in.i_uv.y, in.i_uv.x) / 6.2831897735595703125) + 0.5) * 19.0;
+        float c_1 = floor(t_2);
+        float h = fract(sin((c_1 * 12.98980045318603515625) + in.i_param.z) * 43758.546875);
+        float f_1 = 1.0 - (abs(fract(t_2) - 0.5) * 2.0);
+        float w = f_1 - mix(0.25, 0.980000019073486328125, smoothstep(0.300000011920928955078125, 0.449999988079071044921875 + (0.550000011920928955078125 * h), r_1));
+        a = (smoothstep(0.0, fwidth(w) + 0.00999999977648258209228515625, w) * smoothstep(0.23999999463558197021484375, 0.300000011920928955078125, r_1 + (0.07999999821186065673828125 * h))) * step(r_1, 0.449999988079071044921875 + (0.550000011920928955078125 * h));
+    }
+    else
+    {
+        if (in.i_param.y < 0.5)
+        {
+            a = powr(fast::clamp(1.0 - (2.0 * length(in.i_uv)), 0.0, 1.0), 2.0);
+        }
+        else
+        {
+            float across = in.i_uv.x + 0.5;
+            float br = 0.62000000476837158203125 + (0.37999999523162841796875 * sin((across * 61.0) + (sin(across * 23.0) * 2.0)));
+            a = (((across * across) * mix(br, 1.0, across * across)) * smoothstep(1.0, 0.930000007152557373046875, across)) * mix(in.i_param.z, in.i_param.w, in.i_uv.y + 0.5);
+        }
+    }
+    out.o_color = float4((in.i_col.xyz * in.i_param.x) * a, 0.0);
+    return out;
+}
+

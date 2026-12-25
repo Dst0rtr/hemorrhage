@@ -1,0 +1,182 @@
+/// The mixer: voices, distance and pan, a stone-walled echo, and a soft ceiling.
+namespace hem.snd
+
+const TAKES: u64 = 3
+@derive(Copy)
+struct Voice { id: u64, pos: f32, rate: f32, l: f32, r: f32, wet: f32, repeats: bool }
+
+struct Comb { b: Vec<f32>, i: u64 = 0, lp: f32 = 0.0, fb: f32 }
+priv fn Comb.go(mut c: Comb, x: f32) -> f32 {
+    let y = c.b[c.i]
+    c.lp += (y - c.lp) * 0.45
+    c.b[c.i] = x + c.lp * c.fb
+    c.i = if c.i + 1 == c.b.len() { 0 } else { c.i + 1 }
+    y
+}
+
+pub struct Mixer {
+    bank: Vec<Vec<f32>>
+    voices: Vec<Voice>
+    combs: Vec<Comb>
+    pub master: f32 = 0.8
+    rng: u32 = 9001
+    beat: f32 = 0.0
+    pub out: Vec<f32>
+    /// Loudest sample since it was last cleared, for tests.
+    pub peak: f32 = 0.0
+}
+
+pub fn Mixer.new() -> Mixer needs { std.tasks.Tasks } {
+    let ids = [i for i in 0..(COUNT * TAKES)]
+    let bank = std.tasks.par_map(ids) { i => make(i / TAKES, (i % TAKES).to_u32()) }
+    let combs = [Comb { b: Vec.filled(n, 0.0), fb: 0.80 } for n in [1557u64, 1617, 1491, 1422, 1687, 1361]]
+    let m = Mixer { bank, voices: [], combs, out: [] }
+    m.voices.push(Voice { id: 24 * TAKES, pos: 0.0, rate: 1.0, l: 0.9, r: 0.9, wet: 0.0, repeats: true })
+    m
+}
+
+pub fn Mixer.play(mut m: Mixer, s: Snd, gain: f32, pan: f32, rate: f32, wet: f32) {
+    if m.voices.len() > 40 { return }
+    m.rng = m.rng.wrapping_mul(1664525).wrapping_add(1013904223)
+    let take = ((m.rng >> 16) % 3).to_u64()
+    let jitter = ((m.rng >> 8) & 255).to_f32() / 255.0 * 0.08 - 0.04
+    let p = std.f32.max(-0.85, std.f32.min(0.85, pan))
+    let a = (p + 1.0) * 0.25 * std.f32.PI
+    m.voices.push(Voice { id: index(s) * TAKES + take, pos: 0.0, rate: rate + jitter, l: gain * std.f32.cos(a) * 1.3, r: gain * std.f32.sin(a) * 1.3, wet, repeats: false })
+}
+
+priv fn index(s: Snd) -> u64 {
+    match s {
+        .Swing => 0
+        .SwingBig => 1
+        .Flesh => 2
+        .FleshBig => 3
+        .Hurt => 4
+        .Parry => 5
+        .Shot => 6
+        .Dry => 7
+        .Gore => 8
+        .GoreOut => 9
+        .Dodge => 10
+        .Step => 11
+        .Heal => 12
+        .Transform => 13
+        .Growl => 14
+        .Grunt => 15
+        .FoeSwing => 16
+        .Glint => 17
+        .FoeDie => 18
+        .Die => 19
+        .Rally => 20
+        .Lantern => 21
+        .Exhausted => 22
+        .Clear => 23
+        .Wind => 24
+        .Heart => 25
+    }
+}
+
+/// Starts the sounds for this tick's events, placed around the camera.
+pub fn Mixer.hear(mut m: Mixer, w: hem.sim.World) {
+    let ears = w.p.pos
+    let r = hem.sim.right(w.cam.yaw)
+    for e in w.events {
+        let d = e.pos.sub(ears)
+        let n = d.length()
+        let g = 1.0 / (1.0 + std.f32.max(0.0, n - 2.0) * 0.22)
+        let pan = if n > 0.3 { d.dot(r) / std.f32.max(n, 2.5) } else { 0.0 }
+        match e.kind {
+            .Swing => m.play(.Swing, 1.0, 0.0, if w.p.form == 1 { 0.78 } else { 1.0 }, 0.08)
+            .SwingHeavy => m.play(.SwingBig, 1.0, 0.0, 1.0, 0.10)
+            .Hit => m.play(.Flesh, g * (0.4 + 0.6 * e.amt), pan, 1.0, 0.10)
+            .HitHeavy => m.play(.FleshBig, g, pan, 1.0, 0.16)
+            .Hurt => m.play(.Hurt, 1.0, 0.0, 1.0, 0.10)
+            .HurtHeavy => {
+                m.play(.Hurt, 1.0, 0.0, 0.85, 0.14)
+                m.play(.FleshBig, 0.7, 0.0, 0.8, 0.16)
+            }
+            .Parry => m.play(.Parry, 1.0, pan, 1.0, 0.30)
+            .Shot => m.play(.Shot, 0.9, 0.05, 1.0, 0.34)
+            .DryFire => m.play(.Dry, 1.0, 0.0, 1.0, 0.05)
+            .Gore => m.play(.Gore, 1.0, 0.0, 1.0, 0.14)
+            .GoreOut => m.play(.GoreOut, 1.0, 0.0, 1.0, 0.26)
+            .Dodge => m.play(.Dodge, 1.0, 0.0, 1.0, 0.05)
+            .Step => m.play(.Step, 0.5 + 0.6 * e.amt, 0.0, 1.0, 0.10)
+            .Heal => m.play(.Heal, 1.0, 0.0, 1.0, 0.08)
+            .Transform => m.play(.Transform, 1.0, 0.0, 1.0, 0.12)
+            .FoeAlert => m.play(.Growl, g, pan, 1.0, 0.24)
+            .FoeWind => m.play(.Grunt, g, pan, 1.0, 0.14)
+            .FoeSwing => m.play(.FoeSwing, g, pan, 1.0, 0.10)
+            .Glint => m.play(.Glint, g, pan, 1.0, 0.20)
+            .FoeDie => m.play(.FoeDie, g, pan, 1.0, 0.20)
+            .Die => m.play(.Die, 1.0, 0.0, 1.0, 0.24)
+            .Rally => m.play(.Rally, 1.0, 0.0, 1.0, 0.10)
+            .Lantern | .Respawn => m.play(.Lantern, 1.0, pan, 1.0, 0.36)
+            .Exhausted => m.play(.Exhausted, 1.0, 0.0, 1.0, 0.04)
+            .Clear => m.play(.Clear, 1.0, 0.0, 1.0, 0.36)
+            .Charged => m.play(.Glint, 0.55, 0.0, 0.62, 0.20)
+            .Shrug => m.play(.Grunt, g * 0.7, pan, 0.72, 0.14)
+            .Early => {}
+            .WallHit => m.play(.Dry, 1.0, pan, 0.7, 0.20)
+        }
+    }
+    if w.p.hp > 0.0 && w.p.hp < 32.0 {
+        m.beat += hem.sim.DT
+        if m.beat > 0.85 {
+            m.beat = 0.0
+            m.play(.Heart, 0.8, 0.0, 1.0, 0.0)
+        }
+    } else { m.beat = 0.6 }
+}
+
+/// Fills `out` with `frames` of interleaved stereo.
+pub fn Mixer.render(mut m: Mixer, frames: u64) {
+    m.out.clear()
+    let l: Vec<f32> = Vec.filled(frames, 0.0)
+    let r: Vec<f32> = Vec.filled(frames, 0.0)
+    let send: Vec<f32> = Vec.filled(frames, 0.0)
+    let k: u64 = 0
+    while k < m.voices.len() {
+        let v = m.voices[k]
+        let n = m.bank[v.id].len()
+        let live = true
+        for i in 0..frames {
+            let at = v.pos.to_u64()
+            if at + 1 >= n {
+                if !v.repeats {
+                    live = false
+                    break
+                }
+                v.pos = 0.0
+                at = 0
+            }
+            let f = v.pos - at.to_f32()
+            let s = m.bank[v.id][at] * (1.0 - f) + m.bank[v.id][at + 1] * f
+            l[i] += s * v.l
+            r[i] += s * v.r
+            send[i] += s * v.wet * 0.5 * (v.l + v.r)
+            v.pos += v.rate
+        }
+        if live {
+            m.voices[k] = v
+            k += 1
+        } else {
+            let last = m.voices.len() - 1
+            m.voices.swap(k, last)
+            m.voices.truncate(last)
+        }
+    }
+    for i in 0..frames {
+        let a: f32 = 0.0
+        let b: f32 = 0.0
+        for c in 0..m.combs.len() {
+            let y = m.combs[c].go(send[i])
+            if c % 2 == 0 { a += y } else { b += y }
+        }
+        let x = std.f32.tanh((l[i] + a * 0.55) * m.master)
+        let y = std.f32.tanh((r[i] + b * 0.55) * m.master)
+        m.peak = std.f32.max(m.peak, std.f32.max(x.abs(), y.abs()))
+        m.out.push(x)
+        m.out.push(y)
+    }
+}

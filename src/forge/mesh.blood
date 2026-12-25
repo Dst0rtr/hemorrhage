@@ -1,0 +1,266 @@
+/// Triangle meshes built in code, and the small kit of parts everything solid is made from.
+namespace hem.mesh
+
+// Material layers; `forge.frag` paints them in this order.
+pub const COBBLE: f32 = 0.0
+pub const ASHLAR: f32 = 1.0
+pub const BRICK: f32 = 2.0
+pub const WOOD: f32 = 3.0
+pub const SLATE: f32 = 4.0
+pub const IRON: f32 = 5.0
+pub const CLOTH: f32 = 6.0
+pub const LEATHER: f32 = 7.0
+pub const SKIN: f32 = 8.0
+pub const STEEL: f32 = 9.0
+pub const PLASTER: f32 = 10.0
+pub const LAYERS: u32 = 11
+/// Lit glass and wet blood have no texture; the shader treats them specially.
+pub const GLASS: f32 = 20.0
+pub const GORE: f32 = 21.0
+
+pub const STRIDE: u64 = 16
+
+/// 16 floats a vertex: position, material; normal, occlusion; colour, spare; bones, weights, spare.
+pub struct Mesh { pub v: Vec<f32>, pub i: Vec<u32>, pub mat: f32 = 0.0, pub r: f32 = 1.0, pub g: f32 = 1.0, pub b: f32 = 1.0, pub bone: f32 = 0.0 }
+
+pub fn new() -> Mesh { Mesh { v: [], i: [] } }
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// What the next parts are made of.
+pub fn Mesh.of(mut m: Mesh, mat: f32, r: f32, g: f32, b: f32) {
+    m.mat = mat
+    m.r = r
+    m.g = g
+    m.b = b
+}
+
+pub fn Mesh.count(m: Mesh) -> u32 { (m.v.len() / STRIDE).to_u32() }
+
+pub fn Mesh.vert(mut m: Mesh, p: math.Vec3, n: math.Vec3, ao: f32) -> u32 {
+    let at = m.count()
+    let a: [f32; 16] = [p.x, p.y, p.z, m.mat, n.x, n.y, n.z, ao, m.r, m.g, m.b, 0.0, m.bone, 255.0, 0.0, 0.0]
+    for f in a { m.v.push(f) }
+    at
+}
+pub fn Mesh.tri(mut m: Mesh, a: u32, b: u32, c: u32) {
+    m.i.push(a)
+    m.i.push(b)
+    m.i.push(c)
+}
+/// A flat four-sided face, corners in order round its edge.
+pub fn Mesh.quad(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) {
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    if n.length_sq() < 0.5 { n = c.sub(a).cross(d.sub(a)).normalize_or_zero() }
+    let i = m.vert(a, n, 1.0)
+    let _ = m.vert(b, n, 1.0)
+    let _ = m.vert(c, n, 1.0)
+    let _ = m.vert(d, n, 1.0)
+    m.tri(i, i + 1, i + 2)
+    m.tri(i, i + 2, i + 3)
+}
+/// A quad whose normal is turned to face along `out`.
+pub fn Mesh.face(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, out: math.Vec3) {
+    if b.sub(a).cross(c.sub(a)).dot(out) >= 0.0 { m.quad(a, b, c, d) } else { m.quad(d, c, b, a) }
+}
+
+/// A place to build in: an origin, `x` along, `y` up and `z` out.
+@derive(Copy)
+pub struct Frame { pub o: math.Vec3, pub x: math.Vec3, pub y: math.Vec3, pub z: math.Vec3 }
+
+pub fn at(o: math.Vec3, x: math.Vec3, z: math.Vec3) -> Frame { Frame { o, x, y: math.Vec3.Y, z } }
+pub fn Frame.p(f: Frame, x: f32, y: f32, z: f32) -> math.Vec3 { f.o.add(f.x.scale(x)).add(f.y.scale(y)).add(f.z.scale(z)) }
+pub fn Frame.moved(f: Frame, x: f32, y: f32, z: f32) -> Frame { Frame { o: f.p(x, y, z), x: f.x, y: f.y, z: f.z } }
+/// The same place turned about its own `y`.
+pub fn Frame.turned(f: Frame, a: f32) -> Frame {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    Frame { o: f.o, x: f.x.scale(c).sub(f.z.scale(s)), y: f.y, z: f.z.scale(c).add(f.x.scale(s)) }
+}
+/// Turned about its own `x`, taking `y` toward `z`.
+pub fn Frame.spun(f: Frame, a: f32) -> Frame {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    Frame { o: f.o, x: f.x, y: f.y.scale(c).add(f.z.scale(s)), z: f.z.scale(c).sub(f.y.scale(s)) }
+}
+/// Tipped sideways about its own `z`.
+pub fn Frame.tipped(f: Frame, a: f32) -> Frame {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    Frame { o: f.o, x: f.x.scale(c).add(f.y.scale(s)), y: f.y.scale(c).sub(f.x.scale(s)), z: f.z }
+}
+
+/// A box from corner (x0,y0,z0) to (x1,y1,z1) with its edges cut back by `e`, so they catch light.
+pub fn Mesh.block(mut m: Mesh, f: Frame, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32, e: f32) {
+    let lo: [f32; 3] = [x0, y0, z0]
+    let hi: [f32; 3] = [x1, y1, z1]
+    let axes = [f.x, f.y, f.z]
+    let mid = f.p((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5)
+    let h: [f32; 3] = [(hi[0] - lo[0]) * 0.5, (hi[1] - lo[1]) * 0.5, (hi[2] - lo[2]) * 0.5]
+    for a in 0..3u64 {
+        let b = (a + 1) % 3
+        let c = (a + 2) % 3
+        for s in [1.0f32, -1.0] {
+            let n = axes[a].scale(s)
+            let q = mid.add(n.scale(h[a]))
+            let u = axes[b].scale(h[b] - e)
+            let w = axes[c].scale(h[c] - e)
+            m.face(q.sub(u).sub(w), q.add(u).sub(w), q.add(u).add(w), q.sub(u).add(w), n)
+            if e <= 0.0 { continue }
+            // the bevel this face shares with the next axis round
+            for t in [1.0f32, -1.0] {
+                let n2 = axes[b].scale(t)
+                let p0 = mid.add(n.scale(h[a])).add(n2.scale(h[b] - e))
+                let p1 = mid.add(n.scale(h[a] - e)).add(n2.scale(h[b]))
+                m.face(p0.sub(w), p0.add(w), p1.add(w), p1.sub(w), n.add(n2))
+            }
+        }
+    }
+}
+/// A block standing on `y0`, centred on the frame.
+pub fn Mesh.post(mut m: Mesh, f: Frame, w: f32, d: f32, y0: f32, y1: f32, e: f32) { m.block(f, -w * 0.5, w * 0.5, y0, y1, -d * 0.5, d * 0.5, e) }
+
+/// A shape turned about the frame's `y`, from (radius, height) rings. `flat` keeps hard facets.
+pub fn Mesh.lathe(mut m: Mesh, f: Frame, rings: [(f32, f32)], sides: u64, flat: bool) {
+    for k in 1..rings.len() {
+        let (r0, y0) = rings[k - 1]
+        let (r1, y1) = rings[k]
+        for i in 0..sides {
+            let a = (i.to_f32() + 0.5) / sides.to_f32() * 2.0 * std.f32.PI
+            let b = (i.to_f32() + 1.5) / sides.to_f32() * 2.0 * std.f32.PI
+            let da = f.x.scale(std.f32.cos(a)).add(f.z.scale(std.f32.sin(a)))
+            let db = f.x.scale(std.f32.cos(b)).add(f.z.scale(std.f32.sin(b)))
+            let lo = f.o.add(f.y.scale(y0))
+            let hi = f.o.add(f.y.scale(y1))
+            if flat {
+                m.face(lo.add(da.scale(r0)), lo.add(db.scale(r0)), hi.add(db.scale(r1)), hi.add(da.scale(r1)), da.add(db).scale(y1 - y0).add(f.y.scale(2.0 * (r0 - r1))))
+            } else {
+                let na = da.scale(y1 - y0).add(f.y.scale(r0 - r1)).normalize_or_zero()
+                let nb = db.scale(y1 - y0).add(f.y.scale(r0 - r1)).normalize_or_zero()
+                let q = m.vert(lo.add(da.scale(r0)), na, 1.0)
+                let _ = m.vert(lo.add(db.scale(r0)), nb, 1.0)
+                let _ = m.vert(hi.add(db.scale(r1)), nb, 1.0)
+                let _ = m.vert(hi.add(da.scale(r1)), na, 1.0)
+                m.tri(q, q + 1, q + 2)
+                m.tri(q, q + 2, q + 3)
+            }
+        }
+    }
+}
+
+/// A round bar from `a` to `b`.
+pub fn Mesh.bar(mut m: Mesh, a: math.Vec3, b: math.Vec3, r: f32, sides: u64) {
+    let y = b.sub(a)
+    let n = y.length()
+    if n < 0.0001 { return }
+    let up = y.scale(1.0 / n)
+    let side = if up.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }
+    let x = up.cross(side).normalize_or_zero()
+    m.lathe(Frame { o: a, x, y: up, z: x.cross(up) }, [(0.0, 0.0), (r, 0.0), (r, n), (0.0, n)], sides, sides <= 5)
+}
+
+/// Height of a pointed arch of half-width `w` at `x` from its middle, above the springing line.
+pub fn ogive(x: f32, w: f32) -> f32 {
+    // two arcs of radius `r` centred past the middle
+    let r = w * 1.45
+    let c = r - w
+    let k = x.abs() + c
+    std.f32.sqrt(std.f32.max(0.0, r * r - k * k))
+}
+
+/// The moulded rib round a pointed opening: `w` half-width, springing at `y`, `t` broad, from `z0` out to `z1`.
+pub fn Mesh.arch(mut m: Mesh, f: Frame, w: f32, y: f32, t: f32, z0: f32, z1: f32, steps: u64) {
+    for side in [-1.0f32, 1.0] {
+        let px = side * w
+        let py: f32 = 0.0
+        let n = steps + 1
+        // up the jamb first, then round the curve
+        for i in 0..n {
+            let x = if i == 0 { w } else { w * (1.0 - i.to_f32() / steps.to_f32()) }
+            let h = if i == 0 { y } else { y + ogive(x, w) }
+            let qx = side * x
+            let o0 = out_from(px, py, w, y, t, side)
+            let o1 = out_from(qx, h, w, y, t, side)
+            let a = f.p(px, py, z1)
+            let b = f.p(qx, h, z1)
+            let c = f.p(o1.0, o1.1, z1)
+            let d = f.p(o0.0, o0.1, z1)
+            m.face(a, b, c, d, f.z)
+            let mid = f.p(0.0, y, 0.0)
+            m.face(f.p(px, py, z0), f.p(qx, h, z0), b, a, mid.sub(a))
+            m.face(f.p(o0.0, o0.1, z0), f.p(o1.0, o1.1, z0), c, d, d.sub(mid))
+            px = qx
+            py = h
+        }
+    }
+}
+priv fn out_from(x: f32, y: f32, w: f32, spring: f32, t: f32, side: f32) -> (f32, f32) {
+    if y <= spring + 0.001 { return (x + side * t, y) }
+    // outward from the arc's own centre
+    let cx = -side * (w * 0.45)
+    let dx = x - cx
+    let dy = y - spring
+    let n = std.f32.sqrt(dx * dx + dy * dy)
+    let ox = x + dx / n * t
+    // the two sides meet in a point over the crown
+    if ox * side < 0.0 || x.abs() < 0.001 { return (0.0, y + t * 1.25) }
+    (ox, y + dy / n * t)
+}
+/// The flat panel that fills a pointed opening.
+pub fn Mesh.pane(mut m: Mesh, f: Frame, w: f32, y0: f32, y: f32, z: f32, steps: u64) {
+    for i in 0..(steps * 2) {
+        let a = -w + w * i.to_f32() / steps.to_f32()
+        let b = -w + w * (i + 1).to_f32() / steps.to_f32()
+        m.face(f.p(a, y0, z), f.p(b, y0, z), f.p(b, y + ogive(b, w), z), f.p(a, y + ogive(a, w), z), f.z)
+    }
+}
+
+/// A forged blade: a thick spine thinning to an edge. Each station is (along, edge, bevel, spine),
+/// measured across the blade; `h` is half its thickness.
+pub fn Mesh.blade(mut m: Mesh, f: Frame, st: [(f32, f32, f32, f32)], h: f32) {
+    for i in 1..st.len() {
+        let a = st[i - 1]
+        let b = st[i]
+        for s in [1.0f32, -1.0] {
+            let n = f.x.scale(s)
+            m.face(f.p(0.0, a.0, a.1), f.p(0.0, b.0, b.1), f.p(s * h, b.0, b.2), f.p(s * h, a.0, a.2), n)
+            m.face(f.p(s * h, a.0, a.2), f.p(s * h, b.0, b.2), f.p(s * h, b.0, b.3), f.p(s * h, a.0, a.3), n)
+        }
+        m.face(f.p(h, a.0, a.3), f.p(h, b.0, b.3), f.p(-h, b.0, b.3), f.p(-h, a.0, a.3), f.z.scale(a.3 - a.1))
+    }
+    let e = st[st.len() - 1]
+    m.face(f.p(h, e.0, e.2), f.p(h, e.0, e.3), f.p(-h, e.0, e.3), f.p(-h, e.0, e.2), f.y)
+    let s0 = st[0]
+    m.face(f.p(h, s0.0, s0.2), f.p(h, s0.0, s0.3), f.p(-h, s0.0, s0.3), f.p(-h, s0.0, s0.2), f.y.scale(-1.0))
+}
+
+/// Adds all of `o`.
+pub fn Mesh.join(mut m: Mesh, o: Mesh) {
+    let base = m.count()
+    for f in o.v { m.v.push(f) }
+    for i in o.i { m.i.push(base + i) }
+}
+
+/// Adds a copy of `o` standing in `f`, `k` times its size.
+pub fn Mesh.stand(mut m: Mesh, o: Mesh, f: Frame, k: f32) {
+    let base = m.count()
+    for n in 0..o.count().to_u64() {
+        let q = n * STRIDE
+        let p = f.p(o.v[q] * k, o.v[q + 1] * k, o.v[q + 2] * k)
+        let d = f.x.scale(o.v[q + 4]).add(f.y.scale(o.v[q + 5])).add(f.z.scale(o.v[q + 6]))
+        let a: [f32; 16] = [p.x, p.y, p.z, o.v[q + 3], d.x, d.y, d.z, o.v[q + 7], o.v[q + 8], o.v[q + 9], o.v[q + 10], 0.0, 0.0, 255.0, 0.0, 0.0]
+        for e in a { m.v.push(e) }
+    }
+    for i in o.i { m.i.push(base + i) }
+}
+
+/// A repeatable random number in 0..1 for a place and purpose.
+@overflow(wrap)
+pub fn hash(a: u64, b: u64) -> f32 {
+    let x = a * 0x9E3779B97F4A7C15 + b * 0xC2B2AE3D27D4EB4F + 0x165667B19E3779F9
+    x ^= x >> 29
+    x *= 0xBF58476D1CE4E5B9
+    x ^= x >> 32
+    x *= 0x94D049BB133111EB
+    x ^= x >> 29
+    (x >> 40).to_f32() / 16777216.0
+}

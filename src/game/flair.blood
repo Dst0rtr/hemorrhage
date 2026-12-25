@@ -1,0 +1,814 @@
+/// The lead's own way of moving. Force first: feet push off the ground and stay where they are put, hips
+/// start a blow, the chest follows, and the weapon is fastest as it lands. Only shapes are decided here.
+/// Every pose is shown on the clock that `hem.sim` keeps, so nothing in this file can make a blow land
+/// sooner, later or further.
+namespace hem.pose
+
+const TAU: f32 = 6.2831855
+
+/// The same pose, with channels that can go right round on whichever turn is nearest `b`.
+pub fn Key.near(a: Key, b: Key) -> Key {
+    let o = a
+    for i in [SPIN, FLIP, CART, W_EL, W_AZ, W_ROLL] { o.v[i] = b.v[i] + std.f32.rem_euclid(a.v[i] - b.v[i] + std.f32.PI, TAU) - std.f32.PI }
+    o
+}
+
+// ---- blending ----
+
+/// Moves to `goal` without ever losing speed: what is left of the last move is an offset, with the
+/// velocity it had, that a critically damped spring lets go of. `w` is how hard it lets go.
+pub fn Anim.glide(mut a: Anim, goal: Key, tag: u64, w: f32, dt: f32) {
+    if tag != a.tag {
+        let from = a.raw.near(goal)
+        for i in 0..N {
+            a.off.v[i] = from.v[i] - goal.v[i]
+            a.vel.v[i] = std.f32.max(-14.0, std.f32.min(14.0, a.rate.v[i]))
+        }
+        a.tag = tag
+    }
+    let e = std.f32.exp(-w * dt)
+    let was = a.raw
+    for i in 0..N {
+        let x = a.off.v[i]
+        let c = a.vel.v[i] + w * x
+        a.off.v[i] = (x + c * dt) * e
+        a.vel.v[i] = (a.vel.v[i] - w * c * dt) * e
+        a.raw.v[i] = goal.v[i] + a.off.v[i]
+        a.rate.v[i] = (a.raw.v[i] - was.v[i]) / dt
+    }
+    a.cur = a.raw
+}
+
+/// A smooth line through `ks` that never overshoots a key: it eases at the ends of a swing and runs
+/// straight through the middle of one.
+priv fn curve(ks: [(f32, f32)], t: f32) -> f32 {
+    let n = ks.len()
+    if t <= ks[0].0 { return ks[0].1 }
+    if t >= ks[n - 1].0 { return ks[n - 1].1 }
+    let i: u64 = 0
+    while t > ks[i + 1].0 { i += 1 }
+    let h = ks[i + 1].0 - ks[i].0
+    let u = (t - ks[i].0) / h
+    let m0 = slope(ks, i)
+    let m1 = slope(ks, i + 1)
+    let a = ks[i].1
+    let b = ks[i + 1].1
+    let u2 = u * u
+    let u3 = u2 * u
+    a * (2.0 * u3 - 3.0 * u2 + 1.0) + m0 * h * (u3 - 2.0 * u2 + u) + b * (3.0 * u2 - 2.0 * u3) + m1 * h * (u3 - u2)
+}
+priv fn slope(ks: [(f32, f32)], i: u64) -> f32 {
+    if i == 0 || i + 1 == ks.len() { return 0.0 }
+    let h0 = ks[i].0 - ks[i - 1].0
+    let h1 = ks[i + 1].0 - ks[i].0
+    let d0 = (ks[i].1 - ks[i - 1].1) / h0
+    let d1 = (ks[i + 1].1 - ks[i].1) / h1
+    if d0 * d1 <= 0.0 { return 0.0 }
+    let w0 = 2.0 * h1 + h0
+    let w1 = h1 + 2.0 * h0
+    (w0 + w1) / (w0 / d0 + w1 / d1)
+}
+
+/// How far ahead of the weapon each part of the body runs: eyes, then hips, then chest.
+priv fn early(i: u64) -> f32 {
+    if i == H_YAW || i == H_PITCH { 0.050 } else if i <= P_ROLL { 0.044 } else if i <= C_ROLL { 0.022 } else { 0.0 }
+}
+
+/// Plays poses against the clock, each part of the body on its own lead.
+priv fn play(ks: [(f32, Key)], t: f32) -> Key {
+    let o = ks[0].1
+    for i in 0..N {
+        let line: Vec<(f32, f32)> = [(k.0, k.1.v[i]) for k in ks]
+        o.v[i] = curve(line[..], t + early(i))
+    }
+    o
+}
+
+// ---- standing ----
+
+/// How a weapon is carried: at ease, squared up to someone, and at a run.
+const EASE: u32 = 0
+const READY: u32 = 1
+const RUN: u32 = 2
+
+/// The hands' share of a pose, for one weapon in one form: right hand, weapon, left hand on it or not,
+/// then the left hand by itself. No two are held alike.
+priv fn Key.hold(k: Key, arm: u32, long: bool, how: u32) -> Key {
+    let pi = std.f32.PI
+    let h: [f32; 11] = match arm {
+        // the half moon hangs from the fist; the scythe lies across the shoulders like a yoke
+        1 => if long {
+            match how {
+                EASE => [1.75, -0.02, 0.66, 4.36, 0.06, pi, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [0.95, -0.80, 0.78, 2.25, 0.02, -1.45, 1.0, 0.0, -0.6, 0.6, 1.0]
+                _ => [2.72, -1.08, 0.97, 2.75, -0.05, pi, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        } else {
+            match how {
+                EASE => [1.20, -1.18, 1.08, 0.95, 0.06, 0.0, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [1.10, -0.98, 1.02, 0.45, 0.30, 0.0, 0.0, 0.16, -0.52, 0.62, 0.8]
+                _ => [2.80, -1.08, 0.98, 0.55, 0.50, 0.25, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        }
+        // the wing sits folded behind the shoulder it might have grown from; open, it stands over them
+        2 => if long {
+            match how {
+                EASE => [1.05, -0.50, 0.86, 0.90, 1.22, pi + 0.45, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [0.85, -0.45, 0.66, 2.20, 0.70, pi, 1.0, 0.0, -0.6, 0.6, 1.0]
+                _ => [2.68, -1.03, 0.97, 2.55, 0.22, pi, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        } else {
+            match how {
+                EASE => [1.10, -1.00, 0.90, 2.25, 1.02, pi + 1.30, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [0.80, -0.86, 1.00, 0.20, -0.26, 0.0, 0.0, 1.70, -1.05, 0.62, 0.8]
+                _ => [2.72, -1.02, 0.98, 2.35, 0.12, pi, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        }
+        // the wheel turns beside the hip; on its pole it rests on the ground, and rolls
+        3 => if long {
+            match how {
+                EASE => [1.05, -0.55, 0.86, 1.10, -0.70, -0.75, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [0.70, -0.80, 0.80, 0.10, -0.08, 0.0, 1.0, 0.0, -0.6, 0.6, 1.0]
+                _ => [2.70, -1.12, 0.99, 2.75, -0.72, 0.0, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        } else {
+            match how {
+                EASE => [1.42, -0.86, 1.10, 1.00, -0.10, 0.0, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [1.05, -0.85, 1.04, 0.25, 0.10, 0.35, 0.0, 0.16, -0.52, 0.62, 0.8]
+                _ => [2.76, -1.06, 0.99, 0.20, 0.0, 0.0, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        }
+        // the bell hangs from the fist, never lower than -0.5: past that the overhead swing is half a turn away and
+        // the short way round changes sides. Long, it stands mouth down and is leant on
+        _ => if long {
+            match how {
+                EASE => [0.72, -0.72, 0.46, 1.30, -0.80, 0.70, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [0.60, -0.62, 0.62, 2.55, 0.62, 0.0, 1.0, 0.0, -0.6, 0.6, 1.0]
+                _ => [2.70, -1.10, 0.99, 2.75, -0.55, 0.0, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        } else {
+            match how {
+                EASE => [1.20, -1.00, 0.98, 1.30, -0.44, -0.24, 0.0, 0.55, -1.38, 0.76, 0.0]
+                READY => [1.10, -0.92, 0.95, 1.55, -0.38, -1.45, 0.0, 0.14, -0.52, 0.62, 0.8]
+                _ => [2.72, -1.05, 0.98, 2.55, 0.18, -pi, 0.0, 0.1, -1.4, 0.7, 0.4]
+            }
+        }
+    }
+    with(k, [(R_AZ, h[0]), (R_EL, h[1]), (R_RAD, h[2]), (W_AZ, h[3]), (W_EL, h[4]), (W_ROLL, h[5]), (TWO, h[6]), (L_AZ, h[7]), (L_EL, h[8]), (L_RAD, h[9]), (L_FIST, h[10])])
+}
+
+/// Poses keyed for the old hunter stand lower than a lead does.
+pub fn Key.rise(k: Key) -> Key { with(k, [(PY, k.v[PY] + 0.070), (C_PITCH, k.v[C_PITCH] - 0.06)]) }
+
+/// 0 but for one smooth rise and fall each time round.
+priv fn bump(t: f32, every: f32, at: f32, span: f32) -> f32 {
+    let u = (std.f32.rem_euclid(t, every) - at) / span
+    if u <= 0.0 || u >= 1.0 { return 0.0 }
+    let s = std.f32.sin(u * std.f32.PI)
+    s * s
+}
+
+/// Nothing to prove: tall, weight on one hip, chest open, chin up.
+pub fn lounge(time: f32, long: bool, arm: u32) -> Key {
+    let br = std.f32.sin(time * 1.7)
+    let sway = std.f32.sin(time * 0.6)
+    // now and then they look over a shoulder, or settle the weapon in the hand
+    let look = bump(time, 11.0, 5.0, 2.4)
+    let fuss = bump(time, 7.0, 2.5, 1.1)
+    let k = with(blank(), [
+        (PX, 0.072 + 0.006 * sway), (PY, 0.008 + 0.003 * br), (P_YAW, 0.26), (P_ROLL, -0.155 - 0.012 * sway), (P_PITCH, -0.035)
+        (C_YAW, -0.10 + 0.03 * sway), (C_ROLL, 0.205 + 0.012 * sway), (C_PITCH, -0.045 - 0.022 * br), (H_YAW, -0.12 - 0.55 * look), (H_PITCH, 0.020 + 0.010 * br)
+        (FRX, 0.150), (FRZ, -0.09), (FLX, -0.235), (FLZ, 0.160), (FR_YAW, 0.30), (FL_YAW, -0.42)
+    ]).hold(arm, long, EASE)
+    // breath lifts the shoulders, and what hangs from them comes after
+    let late = std.f32.sin(time * 1.7 - 0.7)
+    with(k, [
+        (R_EL, k.v[R_EL] + 0.016 * br), (L_EL, k.v[L_EL] + 0.016 * br)
+        (W_EL, k.v[W_EL] + 0.026 * late - 0.10 * fuss), (W_AZ, k.v[W_AZ] + 0.03 * sway), (W_ROLL, k.v[W_ROLL] + 0.38 * fuss), (R_OPEN, 0.45 * fuss - 0.14)
+    ])
+}
+/// Squared up to someone: side-on like a duellist, still tall, knees only just unlocked.
+pub fn ready(time: f32, long: bool, arm: u32) -> Key {
+    let br = std.f32.sin(time * 2.3)
+    let sway = std.f32.sin(time * 1.15)
+    let k = with(blank(), [
+        (PX, 0.012 * sway), (PY, 0.012 + 0.005 * br), (PZ, -0.015 + 0.012 * sway), (P_YAW, 0.50), (P_PITCH, 0.0), (P_ROLL, -0.030)
+        (C_YAW, 0.10 + 0.02 * sway), (C_PITCH, -0.020 - 0.016 * br), (C_ROLL, 0.035), (H_YAW, -0.58), (H_PITCH, 0.0)
+        (FRX, 0.115), (FRZ, -0.175), (FLX, -0.060), (FLZ, 0.185), (FR_YAW, 0.85), (FL_YAW, 0.08)
+    ]).hold(arm, long, READY)
+    let late = std.f32.sin(time * 2.3 - 0.8)
+    with(k, [(R_EL, k.v[R_EL] + 0.018 * br), (W_EL, k.v[W_EL] + 0.035 * late), (W_AZ, k.v[W_AZ] + 0.030 * sway), (L_EL, k.v[L_EL] + 0.018 * br)])
+}
+
+/// Coming to rest: the weight arrives, gives a little, and is caught. `t` is how long since.
+pub fn Key.settle(k: Key, t: f32) -> Key {
+    let e = std.f32.exp(-4.6 * t) * std.f32.min(1.0, t * 14.0)
+    let a = std.f32.sin(9.5 * t) * e
+    let b = std.f32.sin(9.5 * t - 0.9) * e
+    with(k, [(PY, k.v[PY] - 0.050 * a), (P_ROLL, k.v[P_ROLL] - 0.06 * a), (C_ROLL, k.v[C_ROLL] + 0.07 * b), (C_PITCH, k.v[C_PITCH] + 0.09 * b), (H_PITCH, k.v[H_PITCH] - 0.07 * b), (R_EL, k.v[R_EL] - 0.14 * b), (L_EL, k.v[L_EL] - 0.10 * b), (W_EL, k.v[W_EL] - 0.17 * b)])
+}
+
+// ---- walking and running ----
+
+/// Ground covered by a step. Forward, it is what people of this height take: about 125 steps a minute at a
+/// walk, 175 at a jog, 195 at a run. Any quicker and it scurries. `on` is how much of it is forward.
+pub fn step_len(sp: f32, on: f32) -> f32 {
+    let short = hem.pose.stride(sp)
+    short + (0.36 + 0.253 * sp - short) * on
+}
+
+/// Thigh from the vertical and bend of the knee, for an ankle `z` ahead of the hip and `h` below it.
+priv fn leg(z: f32, h: f32) -> (f32, f32) {
+    let b = hem.pose.lead()
+    let c = std.f32.min(1.0, std.f32.sqrt(z * z + h * h) / (b.thigh + b.shin))
+    let half = std.f32.acos(c)
+    (std.f32.atan2(z, h) + half, 2.0 * half)
+}
+
+/// A leg swinging through: when (0 leaves the ground, 1 lands), thigh and knee in degrees. Shapes are from
+/// measured strides (Novacheck 1998): the heel folds up behind, the knee drives, the shin reaches last.
+const SWING_WALK: [(f32, f32, f32); 5] = [(0.10, -10.0, 48.0), (0.28, 6.0, 62.0), (0.52, 23.0, 44.0), (0.74, 27.0, 18.0), (0.90, 24.0, 6.0)]
+const SWING_JOG: [(f32, f32, f32); 6] = [(0.12, -18.0, 44.0), (0.28, -5.0, 82.0), (0.45, 22.0, 104.0), (0.61, 44.0, 90.0), (0.76, 48.0, 58.0), (0.90, 38.0, 28.0)]
+const SWING_RUN: [(f32, f32, f32); 6] = [(0.10, -24.0, 52.0), (0.24, -10.0, 94.0), (0.41, 28.0, 122.0), (0.57, 60.0, 110.0), (0.72, 67.0, 76.0), (0.88, 44.0, 34.0)]
+
+/// Where a foot is on the ground: it goes back exactly as fast as the body goes forward, so it stands still,
+/// then rolls up over the ball. `ph` counts from its own landing. Gives how far ahead, how high, the slope.
+priv fn stand(ph: f32, cycle: f32, down: f32, ahead: f32) -> (f32, f32, f32) {
+    let u = ph / down
+    let peel = smooth((u - 0.44) / 0.56)
+    let a = 1.05 * peel
+    let toe = std.f32.sin(a)
+    (ahead * down * cycle - cycle * ph + 0.13 * (1.0 - std.f32.cos(a)), 0.13 * toe, std.f32.tan(a))
+}
+
+/// One foot of the stride: how far ahead, how high, and how steeply its toes point down. `h` is how high the hip is.
+priv fn pace(ph: f32, cycle: f32, down: f32, ahead: f32, jog: f32, run: f32, h: f32) -> (f32, f32, f32) {
+    if ph < down { return stand(ph, cycle, down, ahead) }
+    let b = hem.pose.lead()
+    let span = 1.0 - down
+    let u = (ph - down) / span
+    let rad = std.f32.PI / 180.0
+    let th = [(0.0f32, 0.0f32); 10]
+    let kn = [(0.0f32, 0.0f32); 10]
+    // the curves run on into the ground at both ends, so the foot is already moving with it as it lands
+    for e in 0..4u64 {
+        let t = [down - 0.05, down - 0.0001, 0.0, 0.05][e]
+        let at = [0u64, 1, 8, 9][e]
+        let when = if e < 2 { (t - down) / span } else { 1.0 + t / span }
+        let (z, y, _) = stand(t, cycle, down, ahead)
+        let (a, k) = leg(z, h - y)
+        th[at] = (when, a)
+        kn[at] = (when, k)
+    }
+    for i in 0..6u64 {
+        let w = SWING_WALK[if i < 5 { i } else { 4 }]
+        // the walk has one key fewer: its last is held a moment
+        let wu = if i == 5 { 0.95 } else { w.0 }
+        let j = SWING_JOG[i]
+        let r = SWING_RUN[i]
+        let q = 1.0 - jog - run
+        th[i + 2] = (wu * q + j.0 * jog + r.0 * run, (w.1 * q + j.1 * jog + r.1 * run) * rad)
+        kn[i + 2] = (wu * q + j.0 * jog + r.0 * run, (w.2 * q + j.2 * jog + r.2 * run) * rad)
+    }
+    let a = curve(th, u)
+    let shin = a - curve(kn, u)
+    let z = b.thigh * std.f32.sin(a) + b.shin * std.f32.sin(shin)
+    let y = h - b.thigh * std.f32.cos(a) - b.shin * std.f32.cos(shin)
+    // the foot hangs square off the shin, pointed as it leaves and pulled up to land flat
+    let point = 0.55 * (1.0 - smooth(u / 0.45))
+    let tip = std.f32.max(-0.30, std.f32.min(1.32, -shin * (1.0 - smooth((u - 0.80) / 0.20)) + point))
+    (z, std.f32.max(0.0, y), std.f32.tan(tip))
+}
+
+/// Upright and unhurried until they run; then long, with both feet off the ground between strides.
+pub fn Key.prowl(k: Key, gait: f32, vr: f32, vf: f32, long: bool, arm: u32) -> Key {
+    let sp = std.f32.sqrt(vr * vr + vf * vf)
+    let w = smooth(sp / 1.4)
+    if w <= 0.0 { return k }
+    let run = smooth((sp - 4.2) / 1.6)
+    // between a stroll and a sprint they already mean it: leaning, elbows up
+    let jog = smooth((sp - 2.0) / 1.0) * (1.0 - run)
+    let df = vf / sp
+    let dr = vr / sp
+    let walk = 1.0 - run - jog
+    let g = std.f32.rem_euclid(gait, 1.0)
+    // going sideways or back, feet skim
+    let on = std.f32.max(0.0, df)
+    let cycle = 2.0 * step_len(sp, on)
+    let down = 0.59 * walk + 0.35 * jog + 0.245 * run
+    // hips turn part way toward where the feet are going; the chest stays on the enemy
+    let face = 0.62 * dr * (if df < -0.2 { -1.0 } else { 1.0 })
+    let o = k
+    // Walking, they vault over a straight leg: highest as they pass it. Running, they sink into it and are thrown,
+    // and fall as things fall: the height of the flight follows from how long it lasts.
+    let half = std.f32.rem_euclid(g, 0.5)
+    let vault = -0.024 * std.f32.cos(2.0 * TAU * (g - 0.06))
+    let air = std.f32.max(0.0, 0.5 - down) * cycle / sp
+    let flung = 4.9 * air
+    let spring = if half < down {
+        -std.f32.min(0.052, flung * (down * cycle / sp) / std.f32.PI * 1.25) * std.f32.sin(std.f32.PI * half / std.f32.min(0.5, down))
+    } else {
+        let u = (half - down) / (0.5 - down)
+        flung * air * u * (1.0 - u)
+    }
+    let rise = vault * walk + spring * (1.0 - walk)
+    o.v[PX] = 0.030 * std.f32.cos(TAU * (g - down * 0.5)) * (walk + 0.4 * jog)
+    o.v[PY] = 0.030 * walk + 0.004 * jog - 0.012 * run + rise
+    o.v[PZ] = (0.01 + 0.03 * run) * df
+    let high = hem.pose.lead().hip + o.v[PY] - 0.09
+    let ahead = 0.39 * walk + 0.36 * jog + 0.34 * run
+    // one foot goes down nearly in front of the other, which is what swings the hips
+    let feet: [(u64, f32, f32, u64); 2] = [(FRX, g, 0.040, FR_PIT), (FLX, std.f32.rem_euclid(g + 0.5, 1.0), -0.040, FL_PIT)]
+    for f in feet {
+        let (z, y, tip) = pace(f.1, cycle, down, ahead, jog, run, high)
+        let up = y * (0.40 + 0.60 * on)
+        o.v[f.0] = f.2 * (1.0 + 1.5 * dr.abs()) + z * dr
+        o.v[f.0 + 1] = up
+        // side on, each foot keeps its own lane
+        o.v[f.0 + 2] = z * df + (if f.0 == FRX { -0.16 } else { 0.16 }) * dr.abs()
+        // the solver already drops the toes of a lifted foot
+        o.v[f.3] = (tip - std.f32.min(0.9, up * 3.0)) * on
+    }
+    // c is 1 as the right foot lands and -1 as the left does. Hips lead, chest answers, arms come last
+    let c = std.f32.cos(TAU * g)
+    let hip = std.f32.cos(TAU * (g - down * 0.5))
+    let tw = 0.17 * walk + 0.15 * jog + 0.15 * run
+    // how far the shoulders turn against the hips
+    let turn = 1.95 * walk + 1.75 * (1.0 - walk) + 0.25 * jog + 0.35 * run
+    let lean = (0.060 * walk + 0.215 * jog + 0.300 * run) * df
+    o.v[P_YAW] = face - tw * std.f32.cos(TAU * (g + 0.03)) * on
+    o.v[P_PITCH] = lean
+    o.v[P_ROLL] = 0.08 * dr - (0.105 * walk + 0.070 * jog + 0.050 * run) * hip
+    o.v[C_YAW] = -0.72 * face + turn * tw * c * on
+    // the chest stays proud whatever the hips do, folds a little as they land, and the head is level over it
+    o.v[C_PITCH] = -0.050 * walk - 0.010 * jog + 0.040 * run - 0.8 * rise * (1.0 - walk)
+    o.v[C_ROLL] = 0.04 * dr + (0.105 * walk + 0.070 * jog + 0.045 * run) * std.f32.cos(TAU * (g - down * 0.5 - 0.03))
+    o.v[H_YAW] = -0.28 * face - (turn - 1.0) * tw * c * on
+    o.v[H_PITCH] = -0.90 * (lean + 0.040 * run) + 0.5 * rise * (1.0 - walk)
+    o.v[FR_YAW] = 0.06 + face * 0.8
+    o.v[FL_YAW] = -0.06 + face * 0.8
+    // the weapon has its own place at a run, and is late for every step
+    let fast = with(o, [(TWO, 0.0)]).hold(arm, long, RUN)
+    for i in [R_AZ, R_EL, R_RAD, W_AZ, W_EL, W_ROLL, TWO] { o.v[i] = o.v[i] + (fast.v[i] - o.v[i]) * run }
+    let late = std.f32.cos(TAU * g - 0.9)
+    let bob = std.f32.cos(2.0 * TAU * (g - 0.16) - 1.1)
+    let easy = (1.0 - 0.7 * o.v[TWO]) * on
+    // at a run that arm trails, elbow in: it gives back what the shoulders turn, and swings a hand's breadth from the shoulder
+    let twist = (turn - 1.0) * tw * c * on
+    o.v[R_EL] += (-0.20 + 0.32 * run) * c * easy + 0.03 * bob * run
+    o.v[R_AZ] -= 0.85 * twist * run
+    // the shoulders swing; what trails behind them hardly does
+    o.v[W_AZ] += (0.13 - 0.08 * run) * late * easy - (0.45 + 0.50 * run) * twist
+    o.v[W_EL] += (0.055 + 0.040 * run) * bob
+    // the free arm swings from the shoulder against its own leg. At a run the elbow stays bent and the fist goes
+    // from hip to ribs, no further: a long swing reads as flailing
+    let ca = std.f32.cos(TAU * (g - 0.035))
+    let pump = ca * (0.40 * walk + 0.52 * jog + 0.56 * run) * (0.35 + 0.65 * on)
+    let mine = with(o, [(L_AZ, 0.16 - 0.12 * run - 0.14 * jog), (L_EL, -1.46 + pump + 0.06 * walk + 0.34 * run + 0.20 * jog), (L_RAD, 0.97 - 0.19 * run - 0.13 * jog + (-0.03 * walk - 0.10 * jog - 0.13 * run) * ca), (L_FIST, 0.15 + 0.65 * run + 0.70 * jog)])
+    for i in [L_AZ, L_EL, L_RAD, L_FIST] { o.v[i] = mine.v[i] }
+    k.lerp(o, w)
+}
+
+// ---- the pistol ----
+
+/// A duellist's shot: side on, one long line from the back foot to the muzzle, looking down the arm. It is on the
+/// mark, `high` and `far`, before it fires at `at`, kicks, comes back down onto it, and only then is lowered.
+pub fn duel(t: f32, at: f32, home: Key, high: f32, far: f32, long: bool, arm: u32) -> Key {
+    // a tick late, so it is dead level as it fires
+    let u = t - at - 0.0085
+    let kick = if u < 0.0 { 0.0 } else { std.f32.min(1.0, u / 0.02) * std.f32.exp(-13.0 * u) }
+    // the weapon hangs out to the side, clear of the line and of the back, which is what the player sees
+    let k = with(home, [(TWO, 0.0)]).hold(arm, long, EASE)
+    let up = with(k, [
+        (PX, 0.0), (PY, -0.020 - 0.012 * kick), (PZ, 0.02 - 0.05 * kick), (P_YAW, 0.40 + 0.05 * kick), (P_PITCH, 0.03 - 0.03 * kick), (P_ROLL, 0.0)
+        (C_YAW, 0.18 + 0.14 * kick), (C_PITCH, -0.03 - 0.09 * kick), (C_ROLL, -0.04), (H_YAW, -0.56 - 0.17 * kick), (H_PITCH, 0.04 + 0.05 * kick)
+        (L_AZ, 0.95), (L_EL, 0.05), (L_RAD, 0.98 - 0.20 * kick), (L_FIST, 1.0), (DRAWN, 1.0)
+        (AIM, 1.0), (MARK_Y, high), (MARK_Z, far), (O_EL, 0.62 * kick)
+        (FLX, -0.03), (FLY, 0.0), (FLZ, 0.32), (FL_YAW, 0.10), (FRX, 0.02), (FRY, 0.0), (FRZ, -0.30), (FR_YAW, 0.80), (FR_PIT, 0.0), (FL_PIT, 0.0)
+    ])
+    up.lerp(home, smooth((t - at - 0.25) / 0.16))
+}
+
+// ---- blows ----
+
+/// (loaded, landing, carried through) for each move. They stand tall to load, drop only as it lands, and
+/// `W_ROLL` keeps the edge leading the way the blade is going.
+priv fn blows(id: u64) -> (Key, Key, Key) {
+    let g = with(rest(), [(L_AZ, 0.40), (L_EL, -0.72), (L_RAD, 0.74), (L_FIST, 0.7), (C_PITCH, -0.02), (H_PITCH, 0.0), (P_PITCH, 0.02)])
+    // which foot is in front before and after
+    let right: [(u64, f32); 6] = [(FRX, 0.10), (FRZ, 0.36), (FLX, -0.11), (FLZ, -0.33), (FR_YAW, 0.05), (FL_YAW, -0.65)]
+    let left: [(u64, f32); 6] = [(FRX, 0.12), (FRZ, -0.30), (FLX, -0.10), (FLZ, 0.30), (FR_YAW, 0.70), (FL_YAW, -0.05)]
+    let r = with(g, right[..])
+    let l = with(g, left[..])
+    match id {
+        // down and across from the right shoulder
+        0 => (
+            with(l, [(PY, 0.02), (PZ, -0.07), (P_YAW, 0.76), (C_YAW, 0.54), (P_PITCH, -0.04), (C_PITCH, -0.10), (C_ROLL, 0.12), (H_YAW, -1.21), (R_AZ, 1.20), (R_EL, 0.62), (R_RAD, 0.84), (W_AZ, 2.15), (W_EL, 0.85), (W_ROLL, -0.75), (L_AZ, -0.15), (L_EL, -0.35), (L_RAD, 0.80), (L_FIST, 0.2)]),
+            with(r, [(PY, -0.08), (PZ, 0.08), (P_YAW, -0.14), (C_YAW, -0.10), (P_PITCH, 0.12), (C_PITCH, 0.06), (H_YAW, 0.22), (H_PITCH, -0.12), (R_AZ, 0.14), (R_EL, 0.04), (R_RAD, 1.12), (W_AZ, 0.25), (W_EL, 0.10), (W_ROLL, -0.75)]),
+            with(r, [(PY, -0.11), (PZ, 0.13), (P_YAW, -0.72), (C_YAW, -0.47), (P_PITCH, 0.14), (C_PITCH, 0.08), (C_ROLL, -0.10), (H_YAW, 1.11), (H_PITCH, -0.14), (R_AZ, -0.48), (R_EL, -0.34), (R_RAD, 1.02), (W_AZ, -1.40), (W_EL, -0.42), (W_ROLL, -0.75), (L_AZ, 1.30), (L_EL, -0.90), (L_RAD, 0.90)])
+        )
+        // straight back the other way, finished with a flick as if it were beneath them
+        1 => (
+            with(r, [(PY, -0.01), (PZ, 0.0), (P_YAW, -0.74), (C_YAW, -0.54), (P_PITCH, 0.02), (C_PITCH, -0.04), (H_YAW, 1.19), (R_AZ, -0.88), (R_EL, -0.45), (R_RAD, 0.78), (W_AZ, -2.00), (W_EL, -0.40), (W_ROLL, 1.90), (L_AZ, 0.95), (L_EL, -0.80), (L_RAD, 0.80)]),
+            with(l, [(PY, -0.07), (PZ, 0.09), (P_YAW, 0.12), (C_YAW, 0.08), (P_PITCH, 0.08), (H_YAW, -0.19), (H_PITCH, -0.06), (R_AZ, 0.12), (R_EL, 0.04), (R_RAD, 1.12), (W_AZ, -0.10), (W_EL, 0.06), (L_AZ, 1.05), (L_EL, -0.45), (L_RAD, 1.02), (L_FIST, 0.2), (W_ROLL, 1.50)]),
+            with(l, [(PY, -0.05), (PZ, 0.11), (P_YAW, 0.79), (C_YAW, 0.50), (P_PITCH, 0.03), (C_PITCH, -0.10), (H_YAW, -1.20), (H_PITCH, 0.04), (R_AZ, 1.10), (R_EL, 0.34), (R_RAD, 0.80), (W_AZ, 2.10), (W_EL, 0.62), (W_ROLL, 1.40), (L_AZ, 0.30), (L_EL, -1.10), (L_RAD, 0.90)])
+        )
+        // up from the back foot, legs doing the lifting, and stretched to full height by the end
+        2 => (
+            with(l, [(PY, -0.14), (PZ, -0.06), (P_YAW, 0.76), (C_YAW, 0.42), (P_PITCH, 0.10), (C_PITCH, 0.10), (C_ROLL, 0.16), (H_YAW, -1.10), (H_PITCH, -0.18), (R_AZ, 1.10), (R_EL, -1.05), (R_RAD, 1.02), (W_AZ, 1.95), (W_EL, -0.55), (W_ROLL, -2.35), (L_AZ, 0.0), (L_EL, -0.50), (L_RAD, 0.80)]),
+            with(r, [(PY, -0.05), (PZ, 0.09), (P_YAW, -0.12), (C_YAW, -0.10), (P_PITCH, 0.03), (H_YAW, 0.20), (R_AZ, 0.12), (R_EL, -0.18), (R_RAD, 1.12), (W_AZ, 0.30), (W_EL, 0.05), (W_ROLL, -2.35)]),
+            with(r, [(PY, 0.045), (PZ, 0.10), (P_YAW, -0.66), (C_YAW, -0.30), (P_PITCH, -0.08), (C_PITCH, -0.16), (C_ROLL, -0.14), (H_YAW, 0.89), (H_PITCH, 0.12), (R_AZ, -0.35), (R_EL, 1.12), (R_RAD, 1.08), (W_AZ, -0.75), (W_EL, 1.35), (W_ROLL, -2.35), (L_AZ, 0.80), (L_EL, -1.25), (L_RAD, 0.98)])
+        )
+        // drawn up onto the toes, then everything comes down at once
+        3 | 4 => (
+            with(l, [(PY, 0.055), (PZ, -0.11), (P_YAW, 0.26), (C_YAW, 0.28), (P_PITCH, -0.12), (C_PITCH, -0.34), (H_YAW, -0.50), (H_PITCH, 0.26), (R_AZ, 0.20), (R_EL, 1.42), (R_RAD, 0.90), (W_AZ, 0.12), (W_EL, 2.45), (W_ROLL, 0.0), (L_AZ, 0.12), (L_EL, -0.14), (L_RAD, 1.08), (L_FIST, 0.0), (FLZ, 0.22), (FRZ, -0.26)]),
+            with(r, [(PY, -0.17), (PZ, 0.13), (P_YAW, -0.12), (C_YAW, -0.10), (P_PITCH, 0.26), (C_PITCH, 0.16), (H_YAW, 0.20), (H_PITCH, -0.30), (R_AZ, 0.06), (R_EL, 0.28), (R_RAD, 1.12), (W_AZ, 0.10), (W_EL, 0.38), (W_ROLL, 0.0), (FRZ, 0.48), (FLZ, -0.42), (L_AZ, 0.80), (L_EL, -0.60), (L_RAD, 0.85)]),
+            with(r, [(PY, -0.30), (PZ, 0.18), (P_YAW, -0.26), (C_YAW, -0.20), (P_PITCH, 0.38), (C_PITCH, 0.24), (H_YAW, 0.43), (H_PITCH, -0.48), (R_AZ, -0.14), (R_EL, -0.55), (R_RAD, 1.10), (W_AZ, -0.12), (W_EL, -0.42), (W_ROLL, 0.0), (FRZ, 0.48), (FLZ, -0.42), (L_AZ, 1.45), (L_EL, -0.75), (L_RAD, 1.00)])
+        )
+        // opened out, both hands: the hips drag it round
+        5 => (
+            with(l, [(PY, 0.0), (PZ, -0.09), (P_YAW, 0.92), (C_YAW, 0.58), (P_PITCH, -0.02), (C_PITCH, -0.06), (H_YAW, -1.40), (R_AZ, 0.80), (R_EL, 0.10), (R_RAD, 0.80), (W_AZ, 2.10), (W_EL, 0.62), (W_ROLL, -0.95), (TWO, 1.0)]),
+            with(r, [(PY, -0.12), (PZ, 0.07), (P_YAW, 0.0), (C_YAW, -0.05), (P_PITCH, 0.10), (C_PITCH, 0.04), (H_YAW, 0.05), (H_PITCH, -0.08), (R_AZ, 0.05), (R_EL, -0.20), (R_RAD, 1.02), (W_AZ, 0.50), (W_EL, 0.04), (W_ROLL, -0.95), (TWO, 1.0), (FRZ, 0.42)]),
+            with(r, [(PY, -0.15), (PZ, 0.14), (P_YAW, -0.90), (C_YAW, -0.56), (P_PITCH, 0.10), (C_PITCH, 0.03), (H_YAW, 1.36), (H_PITCH, -0.06), (R_AZ, -0.68), (R_EL, -0.42), (R_RAD, 0.94), (W_AZ, -1.65), (W_EL, -0.38), (W_ROLL, -0.95), (TWO, 0.8), (FRZ, 0.42)])
+        )
+        6 => (
+            with(r, [(PY, -0.02), (PZ, 0.0), (P_YAW, -0.94), (C_YAW, -0.60), (P_PITCH, 0.0), (C_PITCH, -0.05), (H_YAW, 1.43), (R_AZ, -0.66), (R_EL, -0.40), (R_RAD, 0.80), (W_AZ, -2.00), (W_EL, -0.32), (W_ROLL, 2.05), (TWO, 1.0)]),
+            with(l, [(PY, -0.12), (PZ, 0.09), (P_YAW, 0.0), (C_YAW, 0.05), (P_PITCH, 0.10), (C_PITCH, 0.04), (H_YAW, -0.05), (H_PITCH, -0.08), (R_AZ, 0.12), (R_EL, -0.14), (R_RAD, 1.02), (W_AZ, -0.40), (W_EL, 0.05), (W_ROLL, 2.05), (TWO, 1.0), (FLZ, 0.42)]),
+            with(l, [(PY, -0.12), (PZ, 0.12), (P_YAW, 0.88), (C_YAW, 0.54), (P_PITCH, 0.06), (C_PITCH, -0.04), (H_YAW, -1.32), (R_AZ, 0.90), (R_EL, 0.42), (R_RAD, 1.00), (W_AZ, 1.90), (W_EL, 0.72), (W_ROLL, 2.05), (TWO, 0.0), (L_AZ, 0.35), (L_EL, -1.05), (L_RAD, 0.90), (FLZ, 0.42)])
+        )
+        // both hands, straight down
+        7 => (
+            with(l, [(PY, -0.020), (PZ, -0.10), (P_PITCH, -0.09), (C_PITCH, -0.40), (C_YAW, 0.12), (H_YAW, -0.12), (H_PITCH, 0.30), (R_AZ, 0.0), (R_EL, 1.42), (R_RAD, 0.92), (W_AZ, 0.05), (W_EL, 2.55), (W_ROLL, 0.0), (TWO, 1.0), (FLZ, 0.24), (FRZ, -0.26)]),
+            with(r, [(PY, -0.18), (PZ, 0.15), (P_PITCH, 0.28), (C_PITCH, 0.20), (P_YAW, 0.16), (C_YAW, 0.14), (H_YAW, -0.28), (H_PITCH, -0.36), (R_AZ, 0.22), (R_EL, 0.25), (R_RAD, 1.08), (W_AZ, 0.22), (W_EL, 0.35), (W_ROLL, 0.0), (TWO, 1.0), (FRZ, 0.52), (FLZ, -0.44)]),
+            with(r, [(PY, -0.33), (PZ, 0.21), (P_PITCH, 0.42), (C_PITCH, 0.30), (P_YAW, 0.18), (C_YAW, 0.18), (H_YAW, -0.33), (H_PITCH, -0.56), (R_AZ, 0.62), (R_EL, -0.42), (R_RAD, 1.06), (W_AZ, 0.95), (W_EL, -0.24), (W_ROLL, 0.0), (TWO, 1.0), (FRZ, 0.52), (FLZ, -0.44)])
+        )
+        // the reaper: wound so far round the back is to them
+        8 => (
+            with(l, [(PY, -0.06), (PZ, -0.13), (P_YAW, 1.24), (C_YAW, 0.77), (P_PITCH, 0.02), (C_PITCH, -0.04), (C_ROLL, 0.12), (H_YAW, -1.65), (R_AZ, 0.95), (R_EL, -0.62), (R_RAD, 0.82), (W_AZ, 2.30), (W_EL, -0.20), (W_ROLL, -1.95), (TWO, 1.0), (FLZ, 0.40), (FRZ, -0.36)]),
+            with(r, [(PY, -0.22), (PZ, 0.09), (P_YAW, 0.05), (C_YAW, 0.0), (P_PITCH, 0.14), (C_PITCH, 0.06), (H_YAW, -0.05), (H_PITCH, -0.12), (R_AZ, 0.05), (R_EL, -0.18), (R_RAD, 1.08), (W_AZ, 0.60), (W_EL, 0.02), (W_ROLL, -1.95), (TWO, 1.0), (FRZ, 0.52), (FLZ, -0.46)]),
+            with(r, [(PY, -0.24), (PZ, 0.17), (P_YAW, -1.22), (C_YAW, -0.74), (P_PITCH, 0.12), (C_PITCH, -0.02), (C_ROLL, -0.14), (H_YAW, 1.65), (H_PITCH, -0.06), (R_AZ, -0.72), (R_EL, 0.38), (R_RAD, 1.00), (W_AZ, -1.90), (W_EL, 0.62), (W_ROLL, -1.95), (TWO, 0.9), (FRZ, 0.52), (FLZ, -0.46)])
+        )
+        // thrown open by the wrist: the hand lets go and catches it as it locks
+        9 => (
+            with(l, [(PY, 0.03), (PZ, -0.07), (P_YAW, 0.74), (C_YAW, 0.48), (C_PITCH, -0.14), (H_YAW, -1.13), (H_PITCH, 0.06), (R_AZ, 1.00), (R_EL, 0.85), (R_RAD, 0.86), (W_AZ, 2.05), (W_EL, 1.15), (W_ROLL, -0.70), (R_OPEN, 0.55), (L_AZ, 0.0), (L_EL, -0.40), (L_RAD, 0.85), (L_FIST, 0.1)]),
+            with(r, [(PY, -0.12), (PZ, 0.11), (P_YAW, -0.12), (C_YAW, -0.10), (P_PITCH, 0.14), (C_PITCH, 0.08), (H_YAW, 0.20), (H_PITCH, -0.14), (R_AZ, 0.08), (R_EL, 0.06), (R_RAD, 1.12), (W_AZ, 0.20), (W_EL, 0.18), (W_ROLL, -0.70), (FRZ, 0.44)]),
+            with(r, [(PY, -0.16), (PZ, 0.15), (P_YAW, -0.74), (C_YAW, -0.40), (P_PITCH, 0.16), (C_PITCH, 0.08), (H_YAW, 1.06), (H_PITCH, -0.18), (R_AZ, -0.55), (R_EL, -0.42), (R_RAD, 1.06), (W_AZ, -1.15), (W_EL, -0.26), (W_ROLL, -0.70), (L_AZ, 1.35), (L_EL, -0.80), (L_RAD, 0.95), (FRZ, 0.44)])
+        )
+        // hauled in and shut on the way past
+        10 => (
+            with(r, [(PY, -0.05), (P_YAW, -0.74), (C_YAW, -0.47), (P_PITCH, 0.04), (H_YAW, 1.13), (R_AZ, -0.68), (R_EL, -0.55), (R_RAD, 0.88), (W_AZ, -1.65), (W_EL, -0.30), (W_ROLL, 1.35), (L_AZ, 0.80), (L_EL, -0.70), (R_OPEN, 0.35)]),
+            with(l, [(PY, -0.07), (PZ, 0.09), (P_YAW, 0.05), (C_YAW, 0.05), (P_PITCH, 0.07), (H_YAW, -0.09), (R_AZ, 0.10), (R_EL, 0.0), (R_RAD, 1.10), (W_AZ, -0.05), (W_EL, 0.12), (W_ROLL, 1.35)]),
+            with(l, [(PY, 0.0), (PZ, 0.10), (P_YAW, 0.74), (C_YAW, 0.44), (P_PITCH, -0.02), (C_PITCH, -0.12), (H_YAW, -1.10), (H_PITCH, 0.06), (R_AZ, 1.00), (R_EL, 0.45), (R_RAD, 1.04), (W_AZ, 1.65), (W_EL, 0.70), (W_ROLL, 1.35), (L_AZ, 0.25), (L_EL, -1.05), (L_RAD, 0.90)])
+        )
+        // out of a dodge: one long line behind the point
+        11 => (
+            with(l, [(PY, -0.10), (PZ, -0.05), (P_YAW, 0.79), (C_YAW, 0.44), (P_PITCH, 0.10), (H_YAW, -1.14), (H_PITCH, -0.10), (R_AZ, 1.20), (R_EL, -0.45), (R_RAD, 0.66), (W_AZ, 0.15), (W_EL, 0.10), (W_ROLL, -1.0), (L_AZ, -0.15), (L_EL, -0.20), (L_RAD, 0.90)]),
+            with(r, [(PY, -0.17), (PZ, 0.18), (P_YAW, -0.60), (C_YAW, -0.32), (P_PITCH, 0.22), (C_PITCH, 0.0), (H_YAW, 0.86), (H_PITCH, -0.20), (R_AZ, 0.36), (R_EL, 0.08), (R_RAD, 1.14), (W_AZ, 0.50), (W_EL, 0.12), (W_ROLL, -1.0), (L_AZ, 1.40), (L_EL, -0.85), (L_RAD, 0.98), (FRZ, 0.54), (FLZ, -0.48)]),
+            with(r, [(PY, -0.19), (PZ, 0.22), (P_YAW, -0.76), (C_YAW, -0.46), (P_PITCH, 0.24), (C_PITCH, 0.0), (H_YAW, 1.13), (H_PITCH, -0.20), (R_AZ, 0.0), (R_EL, 0.04), (R_RAD, 1.14), (W_AZ, -0.35), (W_EL, 0.04), (W_ROLL, -1.0), (L_AZ, 1.60), (L_EL, -0.80), (L_RAD, 1.02), (FRZ, 0.54), (FLZ, -0.48)])
+        )
+        // out of a run: off one foot, and down with it
+        _ => (
+            with(l, [(PY, 0.15), (PZ, 0.0), (P_YAW, 0.58), (C_YAW, 0.28), (P_PITCH, -0.02), (C_PITCH, -0.34), (H_YAW, -0.80), (H_PITCH, 0.18), (R_AZ, 0.30), (R_EL, 1.30), (R_RAD, 0.94), (W_AZ, 0.30), (W_EL, 2.35), (W_ROLL, 0.0), (L_AZ, 0.0), (L_EL, 0.05), (L_RAD, 0.95), (L_FIST, 0.1), (FLY, 0.40), (FLZ, 0.32), (FRY, 0.24), (FRZ, -0.50)]),
+            with(r, [(PY, -0.17), (PZ, 0.13), (P_YAW, -0.12), (C_YAW, -0.10), (P_PITCH, 0.28), (C_PITCH, 0.16), (H_YAW, 0.20), (H_PITCH, -0.32), (R_AZ, 0.05), (R_EL, 0.20), (R_RAD, 1.12), (W_AZ, 0.10), (W_EL, 0.28), (W_ROLL, 0.0), (FRZ, 0.50), (FLZ, -0.46)]),
+            with(r, [(PY, -0.32), (PZ, 0.19), (P_YAW, -0.54), (C_YAW, -0.18), (P_PITCH, 0.38), (C_PITCH, 0.24), (H_YAW, 0.67), (H_PITCH, -0.48), (R_AZ, -0.22), (R_EL, -0.58), (R_RAD, 1.10), (W_AZ, -0.20), (W_EL, -0.40), (W_ROLL, 0.0), (L_AZ, 1.50), (L_EL, -0.65), (L_RAD, 1.02), (FRZ, 0.50), (FLZ, -0.46)])
+        )
+    }
+}
+
+/// Past `b` on the way from `a`, by a fraction `t`, in the weapon and the hand that holds it.
+priv fn beyond(a: Key, b: Key, t: f32) -> Key {
+    let o = b
+    for i in [R_AZ, R_EL, W_AZ, W_EL, C_YAW] { o.v[i] = b.v[i] + (b.v[i] - a.v[i]) * t }
+    o
+}
+
+/// The whole trunk goes with the blade: it bends toward the side the cut is going, folds over the front foot,
+/// and the free arm is thrown the other way. Feet go wider to hold it up.
+priv fn Key.throw(k: Key, load: Key, id: u64, when: u32) -> Key {
+    let up = id == 2 || id == 3 || id == 4 || id == 7 || id == 12
+    let s: f32 = if load.v[P_YAW] >= 0.0 { 1.0 } else { -1.0 }
+    let o = k
+    match when {
+        0 => {
+            if !up {
+                o.v[C_ROLL] = 0.23 * s
+                o.v[P_ROLL] = 0.09 * s
+                o.v[C_PITCH] -= 0.05
+            }
+            // something long has to be wound up from the ribs
+            if id >= 5 && id <= 8 && id != 7 {
+                o.v[C_YAW] += 0.30 * s
+                o.v[H_YAW] -= 0.30 * s
+            }
+        }
+        1 => {
+            if !up {
+                o.v[C_ROLL] = -0.08 * s
+                o.v[P_PITCH] += 0.12
+                o.v[C_PITCH] += 0.07
+                o.v[H_PITCH] -= 0.16
+            }
+            if id >= 5 && id <= 9 {
+                o.v[P_PITCH] += 0.10
+                o.v[C_PITCH] += 0.06
+                o.v[H_PITCH] -= 0.14
+            }
+            for i in [FRZ, FLZ] { o.v[i] *= 1.10 }
+        }
+        _ => {
+            if !up {
+                o.v[C_ROLL] = -0.27 * s
+                o.v[P_ROLL] = -0.12 * s
+                o.v[P_PITCH] += 0.05
+                o.v[H_PITCH] -= 0.04
+            }
+            // a long weapon drags the back down after it
+            if id >= 5 && id <= 9 {
+                o.v[P_PITCH] += 0.12
+                o.v[C_PITCH] += 0.15
+                o.v[H_PITCH] -= 0.19
+            }
+            // the shoulder goes with it, and the other arm answers
+            o.v[R_RAD] = std.f32.min(1.16, k.v[R_RAD] + 0.09)
+            if id <= 2 {
+                // or, for the quick ones, stays home: fist by the ribs, elbow in, ready for the next
+                for f in [(L_AZ, 0.30f32), (L_EL, -0.62), (L_RAD, 0.60), (L_FIST, 1.0)] { o.v[f.0] = f.1 }
+            } else if k.v[TWO] < 0.5 {
+                o.v[L_EL] = k.v[L_EL] + 0.42
+                o.v[L_AZ] = k.v[L_AZ] + 0.30
+                o.v[L_RAD] = std.f32.min(1.10, k.v[L_RAD] + 0.12)
+            }
+        }
+    }
+    o
+}
+
+/// A blow on the clock of its move: rise into it, still creeping back while it waits, whip through the
+/// landing, let the weight carry past, stand up out of it with the weapon thrown aside, and come home.
+pub fn strike(id: u64, home: Key, t: f32, tw: f32, ta: f32, tr: f32) -> Key {
+    let (l0, l1, l2) = blows(id)
+    let load = l0.throw(l0, id, 0)
+    let land = l1.throw(l0, id, 1)
+    let past = l2.throw(l0, id, 2)
+    let big = id == 3 || id == 4 || id == 7 || id == 8 || id == 12
+    // big blades need longer to come round
+    let go = tw - (if tw > 0.24 && tw < 0.40 && id != 4 { 0.080 } else { 0.052 })
+    let load_at = go * (if big { 0.68 } else { 0.60 })
+    let past_at = tw + ta + 0.012
+    let first = home.near(load).lerp(load, if big { 0.40 } else { 0.55 })
+    let coiled = with(beyond(land, load, if big { 0.055 } else { 0.035 }), [(PY, load.v[PY] + (if id == 7 { -0.075 } else { 0.006 })), (PZ, load.v[PZ] - 0.012)])
+    let over = with(beyond(land, past, 0.17), [(PY, past.v[PY] - 0.020), (C_ROLL, past.v[C_ROLL] * 1.25)])
+    // on the way back up: chest open, chin up, the blade flicked clean
+    let last = home.near(past)
+    let clear = past.lerp(last, 0.52)
+    let tall = with(clear, [
+        (PY, if big { -0.100 } else { 0.012 }), (P_PITCH, -0.02), (C_PITCH, -0.11), (H_PITCH, 0.07), (R_RAD, if big { 1.08 } else { 0.80 }), (R_EL, clear.v[R_EL] + (if big { 0.0 } else { 0.16 }))
+        (W_EL, clear.v[W_EL] - (if big { 0.50 } else { 0.06 })), (W_ROLL, clear.v[W_ROLL] + (if past.v[W_ROLL] > 0.0 { -0.55 } else { 0.55 })), (R_OPEN, 0.30), (TWO, 0.0)
+    ])
+    if id == 0 { tall = with(tall, [(R_AZ, clear.v[R_AZ] + 0.26), (R_RAD, 0.96), (R_EL, clear.v[R_EL] + 0.05)]) }
+    let hefty = id >= 5 && id <= 9
+    if hefty { tall = with(tall, [(PY, -0.050), (P_PITCH, 0.22), (C_PITCH, 0.09), (H_PITCH, -0.26)]) }
+    if big { tall = with(tall, [(R_AZ, 1.30), (R_EL, -0.62), (R_RAD, 1.10), (W_AZ, near_turn(1.15, clear.v[W_AZ])), (W_EL, -0.52), (L_AZ, 0.35), (L_EL, -1.30), (L_RAD, 1.0), (C_YAW, 0.10), (H_YAW, -0.35)]) }
+    let end = past_at + tr
+    let k = play([(0.0, first), (load_at, load), (go, coiled), (tw + ta * 0.2, land), (past_at, past), (past_at + tr * 0.16, over), (past_at + tr * 0.54, tall), (end, last)], t)
+    // feet are told where to be, and `tread` steps them there
+    let on = if t < tw - 0.10 { load } else if t < past_at + tr * 0.50 { land } else { home }
+    for i in [FRX, FRZ, FLX, FLZ, FR_YAW, FL_YAW] { k.v[i] = on.v[i] }
+    k
+}
+/// A blow held back is never still: it winds tighter, and shakes at the end.
+pub fn Key.brood(k: Key, charge: f32) -> Key {
+    let c = smooth(charge / 0.7)
+    let s = std.f32.sin(charge * 7.5)
+    with(k, [
+        (PY, k.v[PY] - 0.175 * c + 0.012 * s), (PZ, k.v[PZ] - 0.11 * c), (H_PITCH, k.v[H_PITCH] + 0.12 * c), (P_YAW, k.v[P_YAW] + 0.36 * c), (C_YAW, k.v[C_YAW] + 0.28 * c + 0.03 * s), (C_PITCH, k.v[C_PITCH] - 0.32 * c + 0.022 * s), (H_YAW, k.v[H_YAW] - 0.64 * c)
+        (W_EL, k.v[W_EL] + 0.72 * c + 0.04 * s), (R_EL, k.v[R_EL] + 0.16 * c + 0.022 * c * std.f32.sin(charge * 90.0)), (L_RAD, k.v[L_RAD] - 0.46 * c), (L_EL, k.v[L_EL] - 0.30 * c), (L_AZ, k.v[L_AZ] + 0.10 * c), (L_FIST, k.v[L_FIST] + (1.0 - k.v[L_FIST]) * c)
+    ])
+}
+
+// ---- dodges ----
+
+/// A burst off one foot. Forward it slips under, sideways it cuts across with the eyes still on you, and
+/// back it bounds away and lands braced.
+pub fn slip(t: f32, vr: f32, vf: f32, home: Key, long: bool, arm: u32) -> Key {
+    let u = t / 0.345
+    let away = home.hold(arm, long, RUN)
+    let arms = with(away, [(L_AZ, 0.30), (L_EL, -0.75), (L_RAD, 0.78), (L_FIST, 0.3), (PX, 0.0), (PZ, 0.0), (C_ROLL, 0.0), (H_YAW, 0.0)])
+    let push: f32 = 0.08
+    let f = play([
+        (push, with(arms, [(PY, -0.13), (P_PITCH, 0.24), (C_PITCH, 0.04), (H_PITCH, -0.26), (P_YAW, 0.24), (C_YAW, 0.14)]))
+        (0.36, with(arms, [(PY, -0.06), (PZ, 0.10), (P_PITCH, 0.50), (C_PITCH, 0.05), (H_PITCH, -0.46), (P_YAW, 0.38), (C_YAW, 0.26), (H_YAW, -0.55), (R_EL, arms.v[R_EL] + 0.25), (L_AZ, -0.10), (L_EL, -0.55), (L_RAD, 0.62)]))
+        (0.70, with(arms, [(PY, -0.08), (PZ, 0.05), (P_PITCH, 0.48), (C_PITCH, 0.05), (H_PITCH, -0.44), (P_YAW, 0.18), (C_YAW, 0.12), (H_YAW, -0.26)]))
+        (0.90, with(arms, [(PY, -0.14), (P_PITCH, 0.31), (C_PITCH, 0.05), (H_PITCH, -0.31), (L_AZ, 0.90), (L_EL, -0.75), (L_RAD, 0.95)]))
+        (1.12, with(arms, [(PY, -0.01), (P_PITCH, 0.0), (C_PITCH, -0.06), (H_PITCH, 0.02), (L_EL, -1.1)]))
+    ], u)
+    let s: f32 = if vr >= 0.0 { 1.0 } else { -1.0 }
+    // sideways: shoulders tip in like a skater's, and the eyes never leave
+    let side = play([
+        (push, with(arms, [(PY, -0.13), (P_PITCH, 0.05), (P_ROLL, 0.16 * s), (C_PITCH, 0.02), (H_PITCH, -0.06), (P_YAW, 0.28 * s), (C_YAW, -0.24 * s)]))
+        (0.36, with(arms, [(PY, -0.12), (P_PITCH, 0.06), (P_ROLL, 0.42 * s), (C_ROLL, -0.20 * s), (C_PITCH, 0.0), (H_PITCH, -0.04), (P_YAW, 0.55 * s), (C_YAW, -0.50 * s), (L_AZ, 1.10), (L_EL, -0.60), (L_RAD, 0.95)]))
+        (0.70, with(arms, [(PY, -0.05), (P_PITCH, 0.03), (P_ROLL, 0.18 * s), (C_ROLL, -0.10 * s), (H_PITCH, -0.02), (P_YAW, 0.28 * s), (C_YAW, -0.24 * s), (L_AZ, 0.80), (L_EL, -0.85), (L_RAD, 0.95)]))
+        (0.90, with(arms, [(PY, -0.12), (P_PITCH, 0.05), (P_ROLL, -0.13 * s), (C_ROLL, 0.10 * s), (C_PITCH, 0.02), (H_PITCH, -0.06), (L_EL, -1.0)]))
+        (1.12, with(arms, [(PY, 0.0), (P_PITCH, -0.01), (C_PITCH, -0.05), (H_PITCH, 0.02), (L_EL, -1.1)]))
+    ], u)
+    // back: up and away, chin high, and down on one braced leg
+    let b = play([
+        (push, with(arms, [(PY, -0.13), (P_PITCH, 0.10), (C_PITCH, 0.04), (H_PITCH, -0.10), (P_YAW, 0.24)]))
+        (0.36, with(arms, [(PY, -0.09), (PZ, -0.21), (P_PITCH, 0.24), (C_PITCH, 0.14), (H_PITCH, -0.26), (P_YAW, 0.62), (H_YAW, -0.60), (L_AZ, -0.55), (L_EL, -0.02), (L_RAD, 0.62), (L_FIST, 0.6)]))
+        (0.66, with(arms, [(PY, -0.20), (PZ, -0.17), (P_PITCH, 0.20), (C_PITCH, 0.12), (H_PITCH, -0.24), (P_YAW, 0.56), (H_YAW, -0.46), (L_AZ, -0.35), (L_EL, -0.20), (L_RAD, 0.70), (L_FIST, 0.5)]))
+        (0.90, with(arms, [(PY, -0.17), (P_PITCH, 0.15), (C_PITCH, 0.06), (H_PITCH, -0.20), (P_YAW, 0.44), (H_YAW, -0.44), (L_EL, -0.90)]))
+        (1.12, with(arms, [(PY, -0.01), (P_PITCH, 0.0), (C_PITCH, -0.05), (H_PITCH, 0.02), (P_YAW, 0.40), (H_YAW, -0.42), (L_EL, -1.1)]))
+    ], u)
+    let wf = std.f32.max(0.0, vf)
+    let wb = std.f32.max(0.0, -vf)
+    let ws = vr.abs()
+    let sum = std.f32.max(0.01, wf + wb + ws)
+    let k = f
+    for i in 0..N { k.v[i] = (f.v[i] * wf + side.v[i] * ws + b.v[i] * wb) / sum }
+    // the foot on the side we are going leads; the other is left behind until it has pushed
+    let lead = curve([(0.0, 0.05), (push, 0.16), (0.36, 0.36 + 0.22 * wb), (0.52, 0.42 + 0.14 * wb), (0.72, 0.40 + 0.04 * wb - 0.28 * wf), (0.90, 0.24 + 0.02 * wb - 0.28 * wf), (1.1, 0.16 - 0.12 * wf)], u)
+    let trail = curve([(0.0, -0.15), (push, -0.34), (0.36, -0.62 - 0.12 * wf), (0.54, -0.52 + 0.06 * wf), (0.72, -0.38 + 0.26 * wf), (0.90, -0.28 + 0.36 * wf), (1.1, -0.18 + 0.12 * wf)], u)
+    let up1 = curve([(0.0, 0.0), (push, 0.04), (0.36, 0.13), (0.54, 0.03 + 0.05 * wf), (0.70, 0.0)], u) * (1.0 + 0.5 * wb + 0.9 * wf)
+    let up2 = curve([(push, 0.0), (0.36, 0.22 + 0.06 * wf), (0.54, 0.17 + 0.21 * wf), (0.72, 0.10 + 0.12 * wf), (0.92, 0.0)], u)
+    let first = vr >= -0.2
+    let (rz, lz) = if first { (lead, trail) } else { (trail, lead) }
+    let (ry, ly) = if first { (up1, up2) } else { (up2, up1) }
+    with(k, [
+        (FRX, 0.12 + rz * vr), (FRZ, rz * vf), (FRY, ry), (FLX, -0.12 + lz * vr), (FLZ, lz * vf), (FLY, ly)
+        (FR_YAW, 0.20 + 0.45 * vr), (FL_YAW, -0.10 + 0.45 * vr), (FR_PIT, 0.0), (FL_PIT, 0.0)
+    ])
+}
+
+// ---- feet ----
+
+/// One foot and the spot it is standing on, in the world.
+@derive(Copy)
+pub struct Foot {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    from: math.Vec3 = math.Vec3.ZERO
+    from_yaw: f32 = 0.0
+    /// Time left in the step being taken, and how long it is altogether.
+    left: f32 = 0.0
+    span: f32 = 0.0
+    /// What is left of the jump between standing and moving freely.
+    slack: math.Vec3 = math.Vec3.ZERO
+    free: bool = true
+    known: bool = false
+}
+@derive(Copy)
+pub struct Feet {
+    pub r: Foot = Foot {}
+    pub l: Foot = Foot {}
+    /// How far the hips have come down to let the legs reach.
+    low: f32 = 0.0
+    /// How high the hips were last tick.
+    tall: f32 = 0.0
+    /// The way the sim faced last tick, and how much of a sudden turn the body still has to make.
+    faced: f32 = 0.0
+    owed: f32 = 0.0
+    /// How fast we were going, and the push of speeding up, stopping and turning as the body feels it: a
+    /// weight on a spring, with its own speed.
+    was: math.Vec3 = math.Vec3.ZERO
+    heave: math.Vec3 = math.Vec3.ZERO
+    drift: math.Vec3 = math.Vec3.ZERO
+    /// Which foot is braking.
+    right: bool = false
+    /// How much of the weapon's weight the ground is taking.
+    pub laid: f32 = 0.0
+    /// Nobody about: stand at ease.
+    pub easy: bool = true
+    /// Which way the flat of the weapon faced last tick.
+    pub flat: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn near_turn(a: f32, b: f32) -> f32 { b + std.f32.rem_euclid(a - b + std.f32.PI, TAU) - std.f32.PI }
+
+/// The sim aims a blow in an instant. The body whips round after it, and is there before it lands.
+pub fn Key.whip(k: Key, mut ft: Feet, yaw: f32, dt: f32) -> Key {
+    let d = near_turn(yaw - ft.faced, 0.0)
+    ft.faced = yaw
+    if d.abs() > 0.22 { ft.owed = near_turn(ft.owed + d, 0.0) }
+    ft.owed *= std.f32.exp(-22.0 * dt)
+    let c = std.f32.cos(ft.owed)
+    let s = std.f32.sin(ft.owed)
+    with(k, [(P_YAW, k.v[P_YAW] + ft.owed), (PX, k.v[PX] * c + k.v[PZ] * s), (PZ, k.v[PZ] * c - k.v[PX] * s)])
+}
+
+/// Weight. Setting off throws the body forward; stopping sits it back over a planted heel while weapon and
+/// arm swing on; turning banks it like a skater. `share` is how much of it shows.
+pub fn Key.sway(k: Key, mut ft: Feet, vel: math.Vec3, yaw: f32, share: f32, dt: f32) -> Key {
+    let push = vel.sub(ft.was)
+    ft.was = vel
+    // a spring that overshoots once
+    ft.drift = ft.drift.add(push.scale(7.5)).sub(ft.heave.scale(150.0 * dt)).sub(ft.drift.scale(15.0 * dt))
+    ft.heave = ft.heave.add(ft.drift.scale(dt))
+    let at = math.Mat3.from_rotation_y(-yaw).mul_vec3(ft.heave)
+    let f = std.f32.max(-1.0, std.f32.min(1.0, at.z / 2.2)) * share
+    let r = std.f32.max(-1.0, std.f32.min(1.0, -at.x / 2.2)) * share
+    let back = std.f32.max(0.0, -f)
+    // stopping, whichever foot is in front goes further out and does the braking
+    let heel = if share > 0.9 { smooth(back * 1.5) } else { 0.0 }
+    if back < 0.04 { ft.right = math.Mat3.from_rotation_y(-yaw).mul_vec3(ft.r.at.sub(ft.l.at)).z > 0.0 }
+    let (rz, lz): (f32, f32) = if ft.right { (0.36, -0.20) } else { (-0.20, 0.36) }
+    with(k, [
+        (FLZ, k.v[FLZ] + (lz - k.v[FLZ]) * heel), (FRZ, k.v[FRZ] + (rz - k.v[FRZ]) * heel)
+        (P_PITCH, k.v[P_PITCH] + 0.22 * std.f32.max(0.0, f) - 0.05 * back), (P_YAW, k.v[P_YAW] + 0.26 * back), (H_YAW, k.v[H_YAW] + 0.22 * r - 0.26 * back), (C_PITCH, k.v[C_PITCH] + 0.06 * f.abs() + 0.24 * back), (H_PITCH, k.v[H_PITCH] - 0.16 * f - 0.26 * back)
+        (P_ROLL, k.v[P_ROLL] + 0.24 * r), (C_ROLL, k.v[C_ROLL] + 0.05 * r)
+        (PY, k.v[PY] - 0.140 * back - 0.03 * r.abs()), (PZ, k.v[PZ] - 0.19 * back)
+        (R_EL, k.v[R_EL] + 0.28 * back - 0.10 * std.f32.max(0.0, f)), (L_EL, k.v[L_EL] + 0.40 * back), (L_AZ, k.v[L_AZ] + 0.35 * back)
+        (W_EL, k.v[W_EL] + 0.22 * back), (W_AZ, k.v[W_AZ] - 0.35 * r)
+    ])
+}
+
+/// Lowers or lifts a long weapon so its end, `far` along and `round` thick, just touches the ground.
+pub fn Key.lay(k: Key, far: f32, round: f32, share: f32, b: Build) -> Key {
+    let o = k
+    for _ in 0..3u64 {
+        let w = solve(o, b)[WEAPON]
+        let flat = std.f32.sqrt(std.f32.max(0.05, 1.0 - w.y.y * w.y.y))
+        let gap = w.o.y + w.y.y * far - round
+        o.v[W_EL] -= std.f32.max(-0.5, std.f32.min(0.5, gap / (far * flat)))
+    }
+    o.v[W_EL] = k.v[W_EL] + (o.v[W_EL] - k.v[W_EL]) * share
+    o
+}
+
+/// Keeps feet where they were put. Unless `free` (running, dodging, in the air), a foot only moves by being
+/// picked up and set down where the body is going to need it. `quick` steps are for blows.
+pub fn Key.tread(k: Key, mut ft: Feet, pos: math.Vec3, yaw: f32, vel: math.Vec3, free: bool, quick: bool, b: Build, dt: f32) -> Key {
+    let o = k
+    let m = math.Mat3.from_rotation_y(yaw)
+    let back = math.Mat3.from_rotation_y(-yaw)
+    let slow = math.Vec3.new(vel.x, 0.0, vel.z)
+    for side in 0..2u64 {
+        let i = if side == 0 { FRX } else { FLX }
+        let j = if side == 0 { FR_YAW } else { FL_YAW }
+        let f = if side == 0 { ft.r } else { ft.l }
+        let other = if side == 0 { ft.l } else { ft.r }
+        let base = math.Vec3.new(pos.x, 0.0, pos.z)
+        let want = base.add(m.mul_vec3(math.Vec3.new(-k.v[i], 0.0, k.v[i + 2])))
+        let want_yaw = yaw - k.v[j]
+        let lift = k.v[i + 1]
+        if !f.known || f.at.sub(want).length() > 2.0 { f = Foot { at: want, yaw: want_yaw, known: true } }
+        if free || lift > 0.10 {
+            if !f.free { f.slack = f.at.sub(want) }
+            f.free = true
+            f.left = 0.0
+            // even at a run, the foot that is down stays down; the difference is made up in the air
+            if lift < 0.014 { f.slack = f.at.sub(want) } else { f.slack = f.slack.scale(std.f32.exp(-24.0 * dt)) }
+            let far = f.slack.length()
+            if far > 0.30 { f.slack = f.slack.scale(0.30 / far) }
+            f.at = want.add(f.slack)
+            f.yaw = want_yaw
+        } else {
+            f.free = false
+            let gap = want.sub(f.at).length()
+            let turned = (near_turn(want_yaw, f.yaw) - f.yaw).abs()
+            if f.left <= 0.0 {
+                let far = gap > (if quick { 0.15 } else { 0.13 }) || turned > 0.55
+                // one at a time, unless it is being torn off its spot
+                if (far && other.left <= 0.0) || gap > 0.60 {
+                    f.span = if quick { 0.115 } else { 0.21 }
+                    f.left = f.span
+                    f.from = f.at
+                    f.from_yaw = f.yaw
+                }
+            }
+            if f.left > 0.0 {
+                f.left = std.f32.max(0.0, f.left - dt)
+                let u = smooth(1.0 - f.left / f.span)
+                // set down where it will be needed, not where it is needed now
+                let to = want.add(slow.scale(std.f32.min(0.10, f.left + 0.02)))
+                f.at = f.from.lerp(to, u)
+                f.yaw = f.from_yaw + (near_turn(want_yaw, f.from_yaw) - f.from_yaw) * u
+                lift += std.f32.sin(u * std.f32.PI) * std.f32.min(0.13, 0.05 + 0.12 * f.from.sub(to).length())
+            }
+        }
+        if side == 0 { ft.r = f } else { ft.l = f }
+        let at = back.mul_vec3(f.at.sub(base))
+        o.v[i] = -at.x
+        o.v[i + 1] = lift
+        o.v[i + 2] = at.z
+        o.v[j] = near_turn(yaw - f.yaw, 0.0)
+        // a leg left far behind goes up on its toes
+        let reach = std.f32.max(0.0, std.f32.sqrt((-at.x + k.v[PX]) * (-at.x + k.v[PX]) + (at.z - k.v[PZ]) * (at.z - k.v[PZ])) - 0.42)
+        if !free && at.z < 0.0 { o.v[i + 1] += std.f32.min(0.11, reach * 0.55) }
+    }
+    // hips come down rather than let a leg be longer than it is
+    let leg = (b.thigh + b.shin) * 0.988
+    let drop: f32 = 0.0
+    for f in [(FRX, 1.0f32), (FLX, -1.0)] {
+        let x = o.v[f.0] - o.v[PX] - f.1 * b.hipw
+        let z = o.v[f.0 + 2] - o.v[PZ]
+        let top = 0.09 + o.v[f.0 + 1] + std.f32.sqrt(std.f32.max(0.20, leg * leg - x * x - z * z))
+        drop = std.f32.max(drop, o.v[PY] - (top - b.hip))
+    }
+    // they sink and rise, never snap
+    // no faster than a body can fall into a crouch, or a long stride cut short snaps the hips down
+    ft.low += std.f32.min(4.2 * dt, (drop - ft.low) * (1.0 - std.f32.exp(-dt * (if drop > ft.low { 38.0 } else { 14.0 }))))
+    // nobody gets off the floor faster than this, not even them
+    o.v[PY] = std.f32.min(o.v[PY] - ft.low, ft.tall + 3.8 * dt)
+    ft.tall = o.v[PY]
+    o
+}

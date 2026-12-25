@@ -1,0 +1,715 @@
+/// The hunter: movement, attacks, dodging, the pistol, healing, and taking a beating.
+namespace hem.sim
+
+pub const P_RADIUS: f32 = 0.34
+pub const F_RADIUS: f32 = 0.36
+const BUFFER: f32 = 0.28
+const DODGE_T: f32 = 0.36
+const DODGE_LEN: f32 = 3.5
+/// A dodge is remembered longer than other presses: it is the one that must never be lost.
+const DODGE_BUFFER: f32 = 0.42
+const VISCERAL_T: f32 = 1.25
+pub const GUN_AT: f32 = 0.13
+pub const DEAD_T: f32 = 1.9
+const ACTIONS: u32 = 191
+/// How near the lantern must be to rest at it.
+pub const REST_REACH: f32 = 3.2
+/// The pistol reaches as far as the eye can lock.
+pub const GUN_REACH: f32 = 18.0
+/// Where a bullet goes in, above the feet.
+const CHEST: math.Vec3 = math.Vec3 { x: 0.0, y: 1.2, z: 0.0 }
+
+/// Remembers a press for a moment, so an input made just before it is legal still counts.
+pub fn World.buffer(mut w: World, inp: Input) {
+    let new = inp.pressed | (inp.held & (w.p.prev_held ^ 0xFFFF))
+    w.p.prev_held = inp.held
+    // a press made while reeling waits for the hunter to recover
+    if w.p.state != .Hit { w.p.buf_t -= DT }
+    if w.p.buf_t <= 0.0 { w.p.buf = 0 }
+    let acts = new & ACTIONS
+    if acts != 0 {
+        // a dodge always wins over whatever else was mashed
+        let pick = acts & (acts ^ (acts - 1))
+        w.p.buf = if acts & B_DODGE != 0 { B_DODGE } else { pick }
+        w.p.buf_t = if acts & B_DODGE != 0 { DODGE_BUFFER } else { BUFFER }
+    }
+    if new & B_LOCK != 0 { w.toggle_lock() }
+}
+
+/// The foe a swing should bend toward: the lock, or whoever is nearest to where the player aims.
+pub fn World.aim(w: World, dir: math.Vec3, far: f32, cone: f32) -> Option<u64> {
+    // the view may linger on a fresh corpse, but blows and bullets must not
+    if w.p.lock != 0 && w.foes[w.p.lock - 1].state != .Dead { return .Some(w.p.lock - 1) }
+    let best: Option<u64> = .None
+    let score = 1000.0
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        if f.state == .Dead { continue }
+        let d = flat(f.pos.sub(w.p.pos))
+        let n = d.length()
+        if n > far { continue }
+        let off = wrap(yaw_of(d) - yaw_of(dir)).abs()
+        if off > cone { continue }
+        let s = n + off * 1.6
+        if s < score {
+            score = s
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Who the pistol is for: the lock; else whoever is where the stick points, or where the player is looking;
+/// else whoever is in front, or close. Never someone behind a wall while there is anyone in the open.
+priv fn World.sight(w: World, stick: math.Vec3) -> Option<u64> {
+    if w.p.lock != 0 && w.foes[w.p.lock - 1].state != .Dead { return .Some(w.p.lock - 1) }
+    let look = if stick.length_sq() > 0.04 { stick } else { fwd(w.cam.yaw) }
+    for (dir, far, cone) in [(look, GUN_REACH, 0.7f32), (fwd(w.p.yaw), GUN_REACH, 0.7), (look, 6.0, 4.0)] {
+        let best: Option<u64> = .None
+        let score = 1000.0
+        for i in 0..w.foes.len() {
+            let f = w.foes[i]
+            let d = flat(f.pos.sub(w.p.pos))
+            let off = wrap(yaw_of(d) - yaw_of(dir)).abs()
+            if f.state == .Dead || d.length() > far || off > cone || !w.level.sees(w.p.pos.add(CHEST), f.pos.add(CHEST)) { continue }
+            // looking straight at someone counts for more than their being a little nearer
+            let s = d.length() + off * 9.0
+            if s < score {
+                score = s
+                best = .Some(i)
+            }
+        }
+        if best is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn wish(w: World, inp: Input) -> math.Vec3 {
+    let v = fwd(w.cam.yaw).scale(inp.my).add(right(w.cam.yaw).scale(inp.mx))
+    let n = v.length()
+    if n > 1.0 { v.scale(1.0 / n) } else { v }
+}
+
+priv fn World.begin(mut w: World, s: PState) {
+    w.p.state = s
+    w.p.t = 0.0
+}
+
+priv fn World.spend(mut w: World, cost: f32) {
+    // a big swing on the last of your breath is allowed, and paid for afterwards
+    w.p.stam = std.f32.max(-22.0, w.p.stam - cost)
+    w.p.stam_wait = if w.p.stam <= 0.0 { 0.75 } else { 0.38 }
+    if w.p.stam <= 0.0 { w.p.winded = true }
+}
+
+priv fn World.begin_attack(mut w: World, id: u64, aim: math.Vec3) {
+    w.begin(.Attack)
+    w.p.move_id = id
+    w.p.swings += 1
+    w.p.charge = 0.0
+    w.p.struck = 0
+    w.p.through = 0
+    // the blow that empties the lungs is still a good one; those after it are not
+    w.p.weak = w.p.winded
+    if w.p.weak { w.emit(.Exhausted, w.p.pos, math.Vec3.ZERO, 0.6) }
+    w.spend(player_move(id).stam)
+    if w.p.lock != 0 { return }
+    if aim.length_sq() > 0.04 {
+        w.p.yaw = turn_toward(w.p.yaw, yaw_of(aim), 1.6)
+    } else if w.aim(fwd(w.p.yaw), 3.4, std.f32.PI) is .Some(i) {
+        // no direction held: whoever is close is who the player means, even just behind
+        w.p.yaw = turn_toward(w.p.yaw, yaw_of(w.foes[i].pos.sub(w.p.pos)), 2.4)
+    }
+}
+
+/// Starts whatever is buffered. `from` is the state being cut short.
+priv fn World.act(mut w: World, inp: Input, allow: u32) -> bool {
+    let b = w.p.buf & allow
+    if b == 0 { return false }
+    let from = w.p.state
+    let aim = wish(w, inp)
+    let running = inp.held & B_RUN != 0 && w.p.vel.length() > 4.6
+    if b & (B_LIGHT | B_HEAVY | B_DODGE | B_TRANSFORM) != 0 && w.p.stam <= 1.0 {
+        w.p.buf = 0
+        w.emit(.Exhausted, w.p.pos, math.Vec3.ZERO, 1.0)
+        return false
+    }
+    w.p.buf = 0
+    if b == B_LIGHT {
+        if w.try_visceral() { return true }
+        let long = w.p.form == 1
+        let steps: u64 = if long { 3 } else { 4 }
+        let next: u64 = 0
+        let chained = from == .Attack || (from == .Free && w.p.t < 0.30)
+        if chained && w.p.combo > 0 && w.p.combo < steps { next = w.p.combo }
+        let id = if long { M_LONG1 + next } else { next }
+        if from == .Dodge {
+            id = M_DASH
+            next = 0
+        } else if running {
+            id = M_LEAP
+            next = 0
+        }
+        w.begin_attack(id, aim)
+        w.p.combo = next + 1
+        w.emit(.Swing, w.p.pos, fwd(w.p.yaw), 1.0)
+        return true
+    }
+    if b == B_HEAVY {
+        w.begin_attack(if running { M_LEAP } else if w.p.form == 1 { M_LONG_HEAVY } else { M_FAST_HEAVY }, aim)
+        w.p.combo = 0
+        w.emit(.SwingHeavy, w.p.pos, fwd(w.p.yaw), 1.0)
+        return true
+    }
+    if b == B_TRANSFORM {
+        let id = if w.p.form == 0 { M_TO_LONG } else { M_TO_FAST }
+        w.p.form = 1 - w.p.form
+        w.begin_attack(id, aim)
+        w.p.combo = 1
+        w.emit(.Transform, w.p.pos, fwd(w.p.yaw), 1.0)
+        return true
+    }
+    if b == B_DODGE {
+        w.begin(.Dodge)
+        w.spend(18.0)
+        w.p.combo = 0
+        w.p.iframes = std.f32.max(w.p.iframes, 0.25)
+        w.p.dodge_dir = if aim.length_sq() > 0.04 { aim.normalize_or_zero() } else { fwd(w.p.yaw).scale(-0.8) }
+        w.emit(.Dodge, w.p.pos, w.p.dodge_dir, 1.0)
+        return true
+    }
+    if b == B_GUN {
+        w.begin(.Gun)
+        w.p.mark = if w.sight(aim) is .Some(i) { i + 1 } else { 0 }
+        // nobody there: at least shoot where they were told to
+        w.p.dodge_dir = if aim.length_sq() > 0.04 { aim.normalize_or_zero() } else { fwd(w.p.yaw) }
+        w.p.combo = 0
+        return true
+    }
+    if b == B_HEAL {
+        if w.p.vials == 0 || w.p.hp >= w.p.max_hp - 0.5 {
+            w.emit(.DryFire, w.p.pos, math.Vec3.ZERO, 0.5)
+            return false
+        }
+        w.begin(.Heal)
+        return true
+    }
+    if b == B_USE && flat(w.level.lantern.sub(w.p.pos)).length() < REST_REACH {
+        w.begin(.Rest)
+        w.p.vel = math.Vec3.ZERO
+        w.emit(.Lantern, w.level.lantern, math.Vec3.ZERO, 1.0)
+        return true
+    }
+    false
+}
+
+priv fn World.try_visceral(mut w: World) -> bool {
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        if f.state != .Parried { continue }
+        let d = flat(f.pos.sub(w.p.pos))
+        if d.length() > 4.4 || wrap(yaw_of(d) - w.p.yaw).abs() > 2.4 { continue }
+        let up = math.Vec3.new(0.0, 1.2, 0.0)
+        if !w.level.sees(w.p.pos.add(up), f.pos.add(up)) { continue }
+        w.begin(.Visceral)
+        w.p.grab = i + 1
+        w.p.combo = 0
+        w.p.iframes = VISCERAL_T + 0.35
+        w.p.yaw = yaw_of(d)
+        w.p.vel = math.Vec3.ZERO
+        w.foes[i].state = .Gored
+        w.foes[i].t = 0.0
+        w.foes[i].yaw = wrap(w.p.yaw + std.f32.PI)
+        return true
+    }
+    false
+}
+
+priv fn World.move_player(mut w: World, vel: math.Vec3) {
+    w.p.vel = vel
+    let q = w.level.push_out(w.p.pos.add(vel.scale(DT)), P_RADIUS)
+    match w.level.ground(q.x, q.z, w.p.pos.y) {
+        .Some(g) => {
+            let y = if g >= w.p.pos.y { ease_to(w.p.pos.y, g, 22.0) } else { std.f32.max(g, w.p.pos.y - 7.0 * DT) }
+            w.p.pos = math.Vec3.new(q.x, y, q.z)
+        }
+        // never step off the edge of the world
+        .None => { w.p.vel = math.Vec3.ZERO }
+    }
+}
+
+priv fn World.lock_yaw(w: World) -> Option<f32> {
+    if w.p.lock == 0 { return .None }
+    let d = flat(w.foes[w.p.lock - 1].pos.sub(w.p.pos))
+    if d.length() < 0.05 { .None } else { .Some(yaw_of(d)) }
+}
+
+pub fn World.in_fight(w: World) -> bool {
+    for f in w.foes {
+        if f.state != .Idle && f.state != .Dead { return true }
+    }
+    false
+}
+
+pub fn World.step_player(mut w: World, inp: Input) {
+    w.p.t += DT
+    w.p.iframes = std.f32.max(0.0, w.p.iframes - DT)
+    w.p.flash = std.f32.max(0.0, w.p.flash - DT * 5.0)
+    w.p.stam_wait -= DT
+    if w.p.stam > 40.0 { w.p.winded = false }
+    let calm = w.p.state == .Free || w.p.state == .Heal || w.p.state == .Hit || w.p.state == .Rest
+    if w.p.stam_wait <= 0.0 && calm { w.p.stam = std.f32.min(100.0, w.p.stam + 48.0 * DT) }
+    if w.p.state != .Dead {
+        w.p.rally_hold -= DT
+        if w.p.rally_hold <= 0.0 { w.p.rally = std.f32.max(w.p.hp, w.p.rally - 15.0 * DT) }
+    }
+    let dir = wish(w, inp)
+    match w.p.state {
+        .Free => w.free(inp, dir)
+        .Attack => w.attack(inp, dir)
+        .Dodge => {
+            w.dodge(inp, dir)
+            let went = w.p.t > 0.25 && w.act(inp, B_LIGHT | B_HEAVY | B_TRANSFORM | B_GUN)
+            let again = !went && w.p.t > 0.31 && w.act(inp, B_DODGE)
+            if !went && !again && w.p.t >= DODGE_T { w.begin(.Free) }
+        }
+        .Gun => {
+            let t = w.p.t
+            // round to face them before it goes off, whichever way they were, and on them until it is lowered
+            let to = if w.p.mark != 0 { flat(w.foes[w.p.mark - 1].pos.sub(w.p.pos)) } else { w.p.dodge_dir }
+            if t < GUN_AT + 0.25 && to.length() > 0.05 { w.p.yaw = turn_toward(w.p.yaw, yaw_of(to), 26.0 * DT) }
+            if t >= GUN_AT && t - DT < GUN_AT { w.fire(if w.p.mark != 0 && w.foes[w.p.mark - 1].state != .Dead { .Some(w.p.mark - 1) } else { .None }) }
+            w.move_player(w.p.vel.scale(0.94))
+            let went = t > 0.30 && w.act(inp, B_LIGHT | B_HEAVY | B_TRANSFORM | B_DODGE)
+            if !went && t > 0.50 { w.begin(.Free) }
+        }
+        .Heal => {
+            let t = w.p.t
+            w.move_player(w.p.vel.lerp(dir.scale(1.5), 0.10))
+            if dir.length_sq() > 0.04 && w.p.lock == 0 { w.p.yaw = turn_toward(w.p.yaw, yaw_of(dir), 5.0 * DT) }
+            w.stride_on()
+            if t >= 0.40 && t - DT < 0.40 && w.p.vials > 0 {
+                w.p.vials -= 1
+                w.p.hp = std.f32.min(w.p.max_hp, w.p.hp + 45.0)
+                w.p.rally = std.f32.max(w.p.rally, w.p.hp)
+                w.emit(.Heal, w.p.pos.add(math.Vec3.new(0.0, 1.0, 0.0)), math.Vec3.ZERO, 1.0)
+            }
+            let went = t > 0.55 && w.act(inp, B_LIGHT | B_HEAVY | B_TRANSFORM | B_DODGE | B_GUN | B_HEAL)
+            if !went && t > 0.75 { w.begin(.Free) }
+        }
+        .Hit => {
+            w.move_player(w.p.vel.scale(0.95))
+            let went = w.p.t > 0.27 && w.act(inp, B_DODGE)
+            if !went && w.p.t > 0.40 { w.begin(.Free) }
+        }
+        .Down => {
+            w.move_player(w.p.vel.scale(0.965))
+            let went = w.p.t > 0.70 && w.act(inp, B_DODGE)
+            if !went && w.p.t > 1.0 { w.begin(.Free) }
+        }
+        .Visceral => w.visceral()
+        .Rest => {
+            if w.p.t >= 0.75 && w.p.t - DT < 0.75 { w.refill(false) }
+            if w.p.t > 1.3 { w.begin(.Free) }
+        }
+        .Dead => {
+            w.move_player(w.p.vel.scale(0.96))
+            if w.p.t >= DEAD_T {
+                w.refill(true)
+                w.emit(.Respawn, w.p.pos, math.Vec3.ZERO, 1.0)
+            }
+        }
+    }
+    let goal: f32 = if w.p.form == 1 { 1.0 } else { 0.0 }
+    if w.p.state != .Attack || w.p.t > player_move(w.p.move_id).wind - 0.10 { w.p.fold = approach(w.p.fold, goal, DT * 9.0) }
+}
+
+/// One tick of a dodge: a burst that hands over to whatever speed the stick is asking for.
+priv fn World.dodge(mut w: World, inp: Input, dir: math.Vec3) {
+    let steer = dir.length_sq() > 0.04
+    // a direction pressed a moment after the button still counts
+    if steer && w.p.t < 0.07 && w.p.dodge_dir.length() < 0.9 { w.p.dodge_dir = dir.normalize_or_zero() }
+    let along = if steer { std.f32.max(0.0, dir.dot(w.p.dodge_dir)) } else { 0.0 }
+    let top: f32 = if inp.held & B_RUN != 0 && !w.p.winded { 6.3 } else if w.p.lock != 0 { 3.5 } else { 3.9 }
+    let out = std.f32.max(0.8, top * along)
+    // 1 - u*u averages 2/3, so this covers DODGE_LEN whatever the leaving speed
+    let burst = (DODGE_LEN / DODGE_T - out) * 1.5
+    let u = std.f32.min(1.0, w.p.t / DODGE_T)
+    let was = w.lock_yaw()
+    w.move_player(w.p.vel.lerp(w.p.dodge_dir.scale(out + burst * (1.0 - u * u)), 0.45))
+    match w.lock_yaw() {
+        .Some(y) => {
+            // a sidestep bends round the locked foe, so it ends where the hunter can answer
+            let side = w.p.dodge_dir.dot(right(y)).abs()
+            if was is .Some(y0) && side > 0.6 {
+                let a = std.f32.max(-0.06, std.f32.min(0.06, wrap(y - y0) * 0.9))
+                w.p.dodge_dir = math.Mat3.from_rotation_y(a).mul_vec3(w.p.dodge_dir)
+            }
+            w.p.yaw = turn_toward(w.p.yaw, y, 14.0 * DT)
+        }
+        .None => { if w.p.dodge_dir.length() > 0.9 { w.p.yaw = turn_toward(w.p.yaw, yaw_of(w.p.dodge_dir), 24.0 * DT) } }
+    }
+    if w.p.t >= 0.29 && w.p.t - DT < 0.29 { w.emit(.Step, w.p.pos, math.Vec3.ZERO, 1.0) }
+}
+
+priv fn World.stride_on(mut w: World) {
+    let sp = w.p.vel.length()
+    let was = w.p.gait
+    // a lead covers more ground with each step; the sound follows the feet
+    let on = if sp > 0.05 { std.f32.max(0.0, w.p.vel.dot(fwd(w.p.yaw)) / sp) } else { 0.0 }
+    w.p.gait += (if w.p.flair { sp / (2.0 * hem.pose.step_len(sp, on)) } else { hem.pose.gait_rate(sp) }) * DT
+    if sp > 0.5 && std.f32.floor(was * 2.0) != std.f32.floor(w.p.gait * 2.0) { w.emit(.Step, w.p.pos, math.Vec3.ZERO, std.f32.min(1.0, sp / 6.0)) }
+    if w.p.gait > 1000.0 { w.p.gait -= 1000.0 }
+}
+
+priv fn World.free(mut w: World, inp: Input, dir: math.Vec3) {
+    let run = inp.held & B_RUN != 0 && dir.length() > 0.5 && !w.p.winded
+    if run && w.in_fight() {
+        w.p.stam = std.f32.max(0.0, w.p.stam - 11.0 * DT)
+        if w.p.stam <= 0.0 { w.p.winded = true }
+        w.p.stam_wait = 0.25
+    }
+    let locked = w.lock_yaw()
+    let top: f32 = if run { 6.3 } else if w.p.lock != 0 { 3.5 } else { 3.9 }
+    let want = dir.scale(top)
+    let k: f32 = if dir.length_sq() > 0.01 { 0.11 } else { 0.16 }
+    w.move_player(w.p.vel.lerp(want, k))
+    if locked is .Some(y) && !run {
+        w.p.yaw = turn_toward(w.p.yaw, y, 11.0 * DT)
+    } else if dir.length_sq() > 0.02 {
+        w.p.yaw = turn_toward(w.p.yaw, yaw_of(dir), 13.0 * DT)
+    }
+    w.stride_on()
+    let _ = w.act(inp, ACTIONS)
+}
+
+priv fn World.attack(mut w: World, inp: Input, dir: math.Vec3) {
+    let m = player_move(w.p.move_id)
+    // holding a heavy attack winds it further back
+    if is_heavy(w.p.move_id) && inp.held & B_HEAVY != 0 && w.p.t >= m.wind - 0.05 && w.p.t < m.wind && w.p.charge < 0.7 {
+        w.p.charge += DT
+        w.p.t -= DT
+        if w.p.charge >= 0.7 { w.emit(.Charged, w.p.pos, fwd(w.p.yaw), 1.0) }
+    }
+    let held_back = w.p.charge > 0.0 && w.p.charge < 0.7 && inp.held & B_HEAVY != 0 && w.p.t < m.wind
+    let t = w.p.t
+    let target = w.aim(if dir.length_sq() > 0.04 { dir } else { fwd(w.p.yaw) }, m.reach + m.lunge + 0.9, 1.25)
+    let gap: f32 = 100.0
+    if target is .Some(i) {
+        let d = flat(w.foes[i].pos.sub(w.p.pos))
+        gap = d.length()
+        if t < m.wind { w.p.yaw = turn_toward(w.p.yaw, yaw_of(d), 9.0 * DT) }
+    } else if t < m.wind && dir.length_sq() > 0.04 {
+        w.p.yaw = turn_toward(w.p.yaw, yaw_of(dir), 6.0 * DT)
+    }
+    let go = m.wind - 0.11
+    if t >= go && t < m.wind + m.act && gap > 1.05 && !held_back {
+        w.move_player(fwd(w.p.yaw).scale(m.lunge / (m.act + 0.11)))
+    } else {
+        w.move_player(w.p.vel.scale(0.86))
+    }
+    if t >= m.wind + 0.015 && t < m.wind + m.act + DT { w.strike(m) }
+    // a swing can be thought better of until it is half wound up; after that it is a commitment
+    let early = t < m.wind * 0.55 || held_back
+    if (early || t > m.wind + m.act + 0.03) && w.act(inp, B_DODGE) { return }
+    if t > m.chain && w.act(inp, B_LIGHT | B_HEAVY | B_TRANSFORM | B_GUN | B_HEAL) { return }
+    if t > m.chain + 0.06 && dir.length_sq() > 0.2 || t >= m.total() { w.begin(.Free) }
+}
+
+/// The nearest foe this swing can reach and has not cut yet.
+priv fn World.next_victim(w: World, m: Move) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near: f32 = 1000.0
+    let up = math.Vec3.new(0.0, 1.1, 0.0)
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        if w.p.struck & (1u64 << i) != 0 || f.state == .Dead || f.state == .Gored { continue }
+        let d = flat(f.pos.sub(w.p.pos))
+        let n = d.length()
+        if n > m.reach + F_RADIUS || n >= near { continue }
+        // someone pressed up against you is hit whatever the angle
+        if n > 0.9 && wrap(yaw_of(d) - w.p.yaw).abs() > m.arc * 0.5 + 0.25 { continue }
+        if !w.level.sees(w.p.pos.add(up), f.pos.add(up)) { continue }
+        near = n
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn World.strike(mut w: World, m: Move) {
+    while w.next_victim(m) is .Some(i) {
+        let f = w.foes[i]
+        let d = flat(f.pos.sub(w.p.pos)).normalize_or_zero()
+        w.p.struck |= 1u64 << i
+        let k = 1.0 + w.p.charge
+        // the first body takes the edge off for the rest
+        let first = w.p.through == 0
+        w.p.through += 1
+        let unseen = f.state == .Idle
+        let dealt = m.dmg * k * (if first { 1.0f32 } else { 0.6 }) * (if w.p.weak { 0.5f32 } else { 1.0 }) * (if unseen { 1.6f32 } else { 1.0 })
+        let weight = m.poise * k * (if first { 1.0f32 } else { 0.75 })
+        w.hurt_foe(i, dealt, if w.p.weak { 9.0 } else { weight }, d, m.push)
+        if !w.p.weak { w.regain(std.f32.min(18.0, dealt * (if first { 0.30f32 } else { 0.15 }))) }
+        let big = (m.dmg >= 45.0 || unseen) && !w.p.weak
+        w.stop = std.f32.max(w.stop, if w.p.weak { 0.02 } else { m.stop * (1.0 + 0.4 * w.p.charge) })
+        w.cam.trauma = std.f32.min(1.0, w.cam.trauma + if big { 0.34 } else { 0.16 })
+        w.cam.kick = fwd(w.p.yaw).scale(if big { 0.16 } else { 0.07 })
+        let at = f.pos.sub(d.scale(0.25)).add(math.Vec3.new(0.0, 1.15, 0.0))
+        w.emit(if big { .HitHeavy } else { .Hit }, at, right(w.p.yaw).scale(if w.p.combo % 2 == 0 { 1.0 } else { -1.0 }), if w.p.weak { 0.3 } else { k })
+    }
+}
+
+/// Rally: striking back returns health lost moments ago.
+priv fn World.regain(mut w: World, amt: f32) {
+    if w.p.rally <= w.p.hp + 0.5 { return }
+    let was = w.p.hp
+    w.p.hp = std.f32.min(w.p.rally, w.p.hp + amt)
+    w.p.rally_hold = std.f32.max(w.p.rally_hold, 0.7)
+    w.emit(.Rally, w.p.pos, math.Vec3.ZERO, w.p.hp - was)
+}
+
+priv fn World.fire(mut w: World, target: Option<u64>) {
+    let muzzle = w.p.pos.add(math.Vec3.new(0.0, 1.38, 0.0)).add(fwd(w.p.yaw).scale(0.85)).add(right(w.p.yaw).scale(-0.12))
+    if w.p.bullets == 0 {
+        w.emit(.DryFire, muzzle, fwd(w.p.yaw), 1.0)
+        return
+    }
+    w.p.bullets -= 1
+    // the event is where the bullet ends up; the look of it starts at the barrel
+    let way = if target is .Some(i) { w.foes[i].pos.add(CHEST).sub(muzzle).normalize_or_zero() } else { fwd(w.p.yaw) }
+    let gone = if target is .Some(i) { std.f32.min(GUN_REACH, w.foes[i].pos.add(CHEST).sub(muzzle).length()) } else { GUN_REACH }
+    let stop = w.level.raycast(muzzle, way, gone)
+    w.emit(.Shot, muzzle.add(way.scale(stop)), way, if stop < gone - 0.01 { 1.0 } else { 0.0 })
+    w.cam.trauma = std.f32.min(1.0, w.cam.trauma + 0.22)
+    if target is .Some(i) {
+        let f = w.foes[i]
+        let up = math.Vec3.new(0.0, 1.2, 0.0)
+        if flat(f.pos.sub(w.p.pos)).length() > GUN_REACH || !w.level.sees(w.p.pos.add(up), f.pos.add(up)) { return }
+        let d = flat(f.pos.sub(w.p.pos)).normalize_or_zero()
+        let m = foe_move(f.move_id)
+        if f.state == .Attack && f.t >= m.parry - 0.10 && f.t <= m.wind + 0.04 {
+            w.foes[i].state = .Parried
+            w.foes[i].t = 0.0
+            w.foes[i].token = false
+            w.foes[i].flash = 1.0
+            w.foes[i].push = d.scale(1.6)
+            w.stop = 0.14
+            w.cam.trauma = std.f32.min(1.0, w.cam.trauma + 0.35)
+            w.emit(.Parry, f.pos.add(up), d, 1.0)
+        } else {
+            if f.state == .Attack && f.t < m.parry { w.emit(.Early, f.pos.add(up), d, 1.0) }
+            w.hurt_foe(i, 7.0, 6.0, d, 0.5)
+            // a shot is heard by everyone standing near its mark
+            w.rouse(i, 8.5)
+            w.emit(.Hit, f.pos.add(up), d, 0.4)
+        }
+    }
+}
+
+priv fn World.visceral(mut w: World) {
+    let i = w.p.grab - 1
+    let t = w.p.t
+    // ease to arm's length
+    let want = w.foes[i].pos.sub(fwd(w.p.yaw).scale(0.98))
+    if t < 0.36 { w.p.pos = w.level.push_out(w.p.pos.lerp(math.Vec3.new(want.x, w.p.pos.y, want.z), 0.10), P_RADIUS) }
+    let at = w.foes[i].pos.add(math.Vec3.new(0.0, 1.15, 0.0))
+    if t >= 0.34 && t - DT < 0.34 {
+        w.emit(.Gore, at, fwd(w.p.yaw), 1.0)
+        w.stop = 0.16
+        w.cam.trauma = std.f32.min(1.0, w.cam.trauma + 0.5)
+    }
+    if t >= 0.76 && t - DT < 0.76 {
+        w.emit(.GoreOut, at, fwd(w.p.yaw).scale(-1.0), 1.0)
+        w.stop = 0.10
+        w.cam.trauma = std.f32.min(1.0, w.cam.trauma + 0.6)
+        w.p.hp = std.f32.min(w.p.max_hp, std.f32.max(w.p.rally, w.p.hp) + 15.0)
+        w.p.rally = w.p.hp
+        w.hurt_foe(i, 170.0, 200.0, fwd(w.p.yaw), 5.0)
+    }
+    if t >= VISCERAL_T {
+        w.p.grab = 0
+        w.begin(.Free)
+    }
+}
+
+/// A blow lands on the player. Returns false if it was dodged.
+pub fn World.hurt_player(mut w: World, dmg: f32, dir: math.Vec3, push: f32, heavy: bool) -> bool {
+    if w.p.iframes > 0.0 || w.p.state == .Dead || w.p.state == .Rest { return false }
+    w.p.rally = if w.p.rally_hold > 0.0 { std.f32.min(w.p.rally, w.p.hp + 25.0) } else { w.p.hp }
+    w.p.hp = std.f32.max(0.0, w.p.hp - dmg)
+    w.p.rally_hold = 1.5
+    w.p.combo = 0
+    w.p.grab = 0
+    w.p.flash = 1.0
+    w.stop = if heavy { 0.12 } else { 0.07 }
+    w.cam.trauma = std.f32.min(1.0, w.cam.trauma + if heavy { 0.7 } else { 0.45 })
+    w.cam.kick = dir.scale(0.2)
+    w.p.vel = dir.scale(push * 1.7)
+    let at = w.p.pos.add(math.Vec3.new(0.0, 1.2, 0.0))
+    if w.p.hp <= 0.0 {
+        w.begin(.Dead)
+        w.p.lock = 0
+        w.deaths += 1
+        w.emit(.Die, at, dir, 1.0)
+        return true
+    }
+    w.p.iframes = if heavy { 1.25 } else { 0.55 }
+    w.begin(if heavy { .Down } else { .Hit })
+    w.emit(if heavy { .HurtHeavy } else { .Hurt }, at, dir, dmg / 30.0)
+    true
+}
+
+/// Puts everyone who walks on this night in their place, unhurt.
+pub fn World.muster(mut w: World) {
+    w.foes = w.level.foes.clone()
+    for l in w.level.late { if l.0 <= w.night { w.foes.push(l.1) } }
+    for i in 0..w.foes.len() {
+        w.foes[i].max_hp *= 1.0 + 0.15 * std.num.min(w.night, 4).to_f32()
+        w.foes[i].hp = w.foes[i].max_hp
+        w.foes[i].hp_shown = w.foes[i].max_hp
+    }
+}
+
+/// Resting or dying: the hunter is made whole and so is everything that wants them dead.
+priv fn World.refill(mut w: World, died: bool) {
+    w.p.hp = w.p.max_hp
+    w.p.rally = w.p.max_hp
+    w.p.stam = 100.0
+    w.p.vials = 5
+    w.p.bullets = MAX_BULLETS
+    w.p.lock = 0
+    w.p.grab = 0
+    if w.cleared && !died { w.night += 1 }
+    w.muster()
+    w.cleared = false
+    if died {
+        w.p.pos = w.level.spawn
+        w.p.yaw = w.level.spawn_yaw
+        w.p.vel = math.Vec3.ZERO
+        w.p.iframes = 0.5
+        w.p.buf = 0
+        w.p.anim = hem.pose.Anim.new()
+        w.cam.yaw = w.level.spawn_yaw
+        w.cam.pitch = 0.22
+        w.cam.focus = w.p.pos.add(math.Vec3.new(0.0, 1.45, 0.0))
+        w.begin(.Free)
+    }
+}
+
+pub fn World.pose_player(mut w: World) {
+    let p = w.p
+    let vr = p.vel.dot(right(p.yaw))
+    let vf = p.vel.dot(fwd(p.yaw))
+    let m = player_move(p.move_id)
+    let idle = hem.pose.rest()
+    let br = std.f32.sin(w.time * 1.9)
+    idle.v[hem.pose.C_PITCH] += 0.025 * br
+    idle.v[hem.pose.PY] += 0.006 * br
+    idle.v[hem.pose.R_EL] += 0.02 * br
+    if p.flair {
+        w.pose_flair(vr, vf)
+        return
+    }
+    let key = match p.state {
+        .Free => idle.locomote(p.gait, vr, vf, 1.0)
+        .Attack => {
+            let (a, b) = hem.pose.player_keys(p.move_id)
+            let k = hem.pose.swing(a, b, hem.pose.rest(), p.anim.from, p.t, m.wind, m.act, m.rec)
+            // a charged heavy trembles
+            k.v[hem.pose.R_EL] += 0.03 * p.charge * std.f32.sin(p.charge * 90.0)
+            k
+        }
+        .Dodge => hem.pose.dodge_key(p.t, p.dodge_dir.dot(right(p.yaw)), p.dodge_dir.dot(fwd(p.yaw)))
+        .Gun => hem.pose.gun_key(p.t)
+        .Heal => hem.pose.heal_key(p.t).locomote(p.gait, vr, vf, 0.0)
+        .Hit => hem.pose.hurt_key(p.t, 1.0)
+        .Down => hem.pose.down_key(p.t, false)
+        .Visceral => hem.pose.gore_key(p.t)
+        .Dead => hem.pose.die_key(p.t)
+        .Rest => hem.pose.use_key(std.f32.min(p.t, 1.6 - p.t))
+    }
+    let tag = w.pose_tag()
+    let blend: f32 = match p.state {
+        .Free => 0.14
+        .Attack => 0.05
+        _ => 0.06
+    }
+    w.p.anim.drive(key, tag, blend, DT)
+}
+
+/// Changes whenever a new pose is begun.
+priv fn World.pose_tag(w: World) -> u64 {
+    match w.p.state {
+        // squaring up and standing down are moves of their own
+        .Free => if w.p.feet.easy { 0 } else { 9 }
+        .Attack => 100 + w.p.swings
+        .Dodge => 1
+        .Gun => 2
+        .Heal => 3
+        .Hit => 4
+        .Down => 5
+        .Visceral => 6
+        .Dead => 7
+        .Rest => 8
+    }
+}
+
+/// The lead's pose this tick: the move, eased out of the last one, on feet that stay put.
+priv fn World.pose_flair(mut w: World, vr: f32, vf: f32) {
+    let p = w.p
+    let long = p.form != 0
+    let m = player_move(p.move_id)
+    // the stance to come home to is settled before a move begins: killing the last of them must not change it halfway
+    if p.state == .Free { w.p.feet.easy = p.lock == 0 && !w.in_fight() }
+    let home_easy = w.p.feet.easy
+    let home = if !home_easy { hem.pose.ready(w.time, long, p.arm) } else { hem.pose.lounge(w.time, long, p.arm) }
+    let key = match p.state {
+        .Free => home.settle(p.t).prowl(p.gait, vr, vf, long, p.arm)
+        .Attack => {
+            hem.pose.strike(p.move_id, home, p.t, m.wind, m.act, m.rec).brood(p.charge)
+        }
+        .Dodge => hem.pose.slip(p.t, p.dodge_dir.dot(right(p.yaw)), p.dodge_dir.dot(fwd(p.yaw)), home, long, p.arm)
+        .Gun => {
+            let high: f32 = 1.40
+            let far: f32 = 12.0
+            if p.mark != 0 {
+                let to: math.Vec3 = w.foes[p.mark - 1].pos.sub(p.pos)
+                high = to.y + CHEST.y
+                far = flat(to).length()
+            }
+            hem.pose.duel(p.t, GUN_AT, home, high, far, long, p.arm)
+        }
+        .Heal => hem.pose.heal_key(p.t).rise().locomote(p.gait, vr, vf, 0.0)
+        .Hit => hem.pose.hurt_key(p.t, 1.0).rise()
+        .Down => hem.pose.down_key(p.t, false)
+        .Visceral => hem.pose.with(hem.pose.gore_key(p.t).rise(), [(hem.pose.L_FIST, 1.0)])
+        .Dead => hem.pose.die_key(p.t)
+        .Rest => hem.pose.use_key(std.f32.min(p.t, 1.6 - p.t)).rise()
+    }
+    // a blow must be fully loaded by the time it goes, however fast it is
+    let grip: f32 = match p.state {
+        .Free => 17.0
+        .Attack => std.f32.max(18.0, std.f32.min(46.0, 4.6 / (m.wind - 0.05)))
+        .Dodge => 42.0
+        .Gun => 58.0
+        _ => 34.0
+    }
+    w.p.anim.glide(key, w.pose_tag(), grip, DT)
+    let sp = p.vel.length()
+    let free = match p.state {
+        .Free | .Heal => sp > 0.9
+        .Attack | .Gun | .Rest | .Hit => false
+        _ => true
+    }
+    let share: f32 = match p.state {
+        .Free => 1.0
+        .Attack | .Dodge => 0.35
+        _ => 0.0
+    }
+    w.p.anim.cur = w.p.anim.cur.sway(mut w.p.feet, p.vel, p.yaw, share, DT).whip(mut w.p.feet, p.yaw, DT).tread(mut w.p.feet, p.pos, p.yaw, p.vel, free, p.state == .Attack, hem.pose.lead(), DT)
+    // the wheel rolls and the bell stands, unless there is someone to raise them to
+    let down = long && p.arm >= 3 && p.state == .Free && (home_easy || (sp > 5.0 && p.lock == 0))
+    w.p.feet.laid = approach(w.p.feet.laid, if down { 1.0 } else { 0.0 }, DT * (if down { 3.0 } else { 9.0 }))
+    w.p.anim.cur = w.p.anim.cur.steady(mut w.p.feet.flat)
+    if w.p.feet.laid > 0.0 { w.p.anim.cur = w.p.anim.cur.lay(if p.arm == 3 { 1.04 } else { 1.44 }, if p.arm == 3 { 0.48 } else { 0.24 }, hem.pose.smooth(w.p.feet.laid), hem.pose.lead()) }
+}

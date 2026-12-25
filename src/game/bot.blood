@@ -1,0 +1,112 @@
+/// Automatic players: a masher for robustness.
+namespace hem.sim
+
+/// Pseudo-random mashing, the same for the same seed.
+@overflow(wrap)
+pub fn mash(seed: u64, i: u64) -> Input {
+    let x = (i / 9 + 1) * 6364136223846793005 + seed * 1442695040888963407
+    x ^= x >> 29
+    x = x * 0xBF58476D1CE4E5B9
+    x ^= x >> 32
+    let a = (x & 0xFFFF).to_f32() / 65536.0 * 6.283
+    let held = ((x >> 16) & 0x1FF).to_u32() & ((x >> 32) & 0x1FF).to_u32()
+    Input { mx: std.f32.cos(a), my: std.f32.sin(a) * 0.7 + 0.3, lx: ((x >> 48) & 0xFF).to_f32() / 255.0 * 0.04 - 0.02, held }
+}
+
+/// A fair player: it presses the buttons a person has, and only knows what was on screen
+/// `lag` ticks ago.
+pub struct Bot {
+    pub lag: u64 = 28
+    /// 0..1: how often it answers a glint with the pistol instead of dodging.
+    pub nerve: f32 = 0.3
+    /// 0..1: how often it notices an attack at all.
+    pub care: f32 = 0.85
+    seen: Vec<(u64, u64, f32)>
+    press: u32 = 0
+    wait: f32 = 0.0
+    plan: u32 = 0
+    judged: u64 = 999
+    rng: u64
+}
+
+pub fn Bot.new(seed: u64) -> Bot { Bot { seen: [], rng: seed * 7919 + 88172645463325252 } }
+
+priv fn Bot.roll(mut b: Bot) -> f32 {
+    let x = b.rng
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    b.rng = x
+    (x >> 40).to_f32() / 16777216.0
+}
+
+pub fn Bot.think(mut b: Bot, w: World) -> Input {
+    let inp = Input {}
+    // the nearest danger right now goes into the memory; decisions use an old one
+    let near = 1000.0
+    let who: Option<u64> = .None
+    let threat = (999u64, 0u64, 0.0f32)
+    let danger = 100.0
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        if f.state == .Dead { continue }
+        let d = flat(f.pos.sub(w.p.pos)).length()
+        if d < near {
+            near = d
+            who = .Some(i)
+        }
+        if f.state == .Attack && d < 4.6 {
+            let left = foe_move(f.move_id).wind - f.t
+            if left > -0.05 && left < danger {
+                danger = left
+                threat = (i, f.move_id, f.t)
+            }
+        }
+    }
+    b.seen.push(threat)
+    let old: (u64, u64, f32) = if b.seen.len() > b.lag { b.seen[b.seen.len() - 1 - b.lag] } else { (999, 0, 0.0) }
+    if who is .Some(i) {
+        let f = w.foes[i]
+        let to = yaw_of(f.pos.sub(w.p.pos))
+        if w.p.lock == 0 { inp.lx = -std.f32.max(-0.05, std.f32.min(0.05, wrap(to - w.cam.yaw) * 0.12)) }
+        if near > 2.0 { inp.my = 1.0 }
+        if near > 9.0 { inp.held |= B_RUN }
+        // blocked by a pillar: step round it
+        if near > 3.0 && w.p.state == .Free && w.p.t > 0.5 && !w.level.sees(w.p.pos.add(math.Vec3.new(0.0, 1.0, 0.0)), f.pos.add(math.Vec3.new(0.0, 1.0, 0.0))) { inp.mx = 0.9 }
+        b.wait -= DT
+        if b.wait <= 0.0 {
+            let go: u32 = 0
+            let id = old.0 * 100000 + old.1 * 1000 + (w.time - old.2).to_u64() % 1000
+            let left = if old.0 != 999 { foe_move(old.1).wind - old.2 - b.lag.to_f32() * DT } else { 100.0 }
+            if old.0 != 999 && id != b.judged && left < 0.45 {
+                b.judged = id
+                let r = b.roll()
+                b.plan = if r > b.care { 0 } else if b.roll() < b.nerve && w.p.bullets > 0 { B_GUN } else { B_DODGE }
+            }
+            if b.plan == B_GUN && left < 0.34 {
+                go = B_GUN
+                b.plan = 0
+            } else if b.plan == B_DODGE && left < 0.10 {
+                go = B_DODGE
+                inp.my = 0.3
+                inp.mx = 1.0
+                b.plan = 0
+            } else if b.plan == 0 && w.p.hp < 42.0 && w.p.vials > 0 && near > 3.4 {
+                go = B_HEAL
+            } else if b.plan == 0 && w.p.lock == 0 && near < 9.0 {
+                go = B_LOCK
+            } else if f.state == .Parried && near < 3.4 {
+                go = B_LIGHT
+            } else if b.plan == 0 && near < 2.4 && w.p.stam > 32.0 {
+                go = if b.roll() < 0.12 { B_TRANSFORM } else if b.roll() < 0.12 { B_HEAVY } else { B_LIGHT }
+            } else if w.p.hp < 42.0 && w.p.vials > 0 && near < 3.4 {
+                inp.my = -1.0
+            }
+            if go != 0 {
+                inp.held |= go
+                b.wait = 0.16 + 0.10 * b.roll()
+            }
+        }
+    }
+    inp
+}

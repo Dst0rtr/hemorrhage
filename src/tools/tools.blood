@@ -1,0 +1,197 @@
+/// Windowless modes for testing: replay an input log to pictures, and dump sounds and lettering.
+namespace hem.tools
+
+priv fn want(what: str) -> hem.gpu.GpuError { hem.gpu.GpuError { what: what.clone() } }
+priv fn arg_num(i: u64, other: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.arg(i) ?? "") ?? other }
+
+@derive(Copy) struct Step { ticks: u64, inp: hem.sim.Input }
+
+priv fn parse(log: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for line in log.split("\n") {
+        let f: Vec<f32> = []
+        for w in line.split(" ") { if w != "" { f.push(std.num.parse_f32(w) ?? 0.0) } }
+        if f.len() < 6 { continue }
+        out.push(Step { ticks: f[0].to_u64(), inp: hem.sim.Input { held: f[1].to_u32(), mx: f[2], my: f[3], lx: f[4], ly: f[5] } })
+    }
+    out
+}
+
+/// What an event sounds like to someone who can't see it, or `None` for silence.
+priv fn caption(k: hem.sim.Ev) -> Option<str> {
+    match k {
+        .Hit | .HitHeavy => .Some("wet impact of your blade")
+        .Hurt | .HurtHeavy => .Some("you grunt in pain")
+        .Parry => .Some("a loud metallic CLANG")
+        .Shot => .Some("your pistol fires")
+        .DryFire => .Some("a dry click")
+        .Gore | .GoreOut => .Some("a deep wet tearing")
+        .Transform => .Some("your weapon clacks into a new shape")
+        .Heal => .Some("two heavy heartbeats, a sigh")
+        .Rally => .Some("a warm rising pulse")
+        .FoeAlert => .Some("an angry growl")
+        .FoeWind => .Some("a short snarl of effort")
+        .Glint => .Some("a high bright ting")
+        .FoeSwing => .Some("something heavy cuts the air")
+        .FoeDie => .Some("a dying groan and a thud")
+        .Die => .Some("a deep tolling boom")
+        .Lantern | .Respawn => .Some("soft chimes")
+        .Charged => .Some("a low metal hum peaks from your weapon")
+        .Shrug => .Some("a low growl: it did not flinch")
+        .Exhausted => .Some("you gasp, out of breath")
+        .Clear => .Some("a slow bell chord")
+        _ => .None
+    }
+}
+
+/// `--replay LOG OUT W H COLS T1,T2,... FROM [debug [NIGHT [INK [HERO [FLAIR]]]]]`: replays LOG and writes the chosen ticks as
+/// one grid. Each log line is `ticks held mx my lx ly`, look in radians per tick. Prints what was
+/// heard after tick FROM, since a picture is silent.
+pub fn replay(dir: str) needs { hem.sdl.Sdl, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { hem.gpu.GpuError } {
+    let log = try { std.sys.Fs.read_text(std.sys.Env.arg(1) ?? "")? } catch { _ => fail want("cannot read the input log") }
+    let out = std.sys.Env.arg(2) ?? "out/replay.png"
+    let w = arg_num(3, 640).to_u32()
+    let h = arg_num(4, 360).to_u32()
+    let cols = std.num.max(1, arg_num(5, 1))
+    let shots = [std.num.parse_u64(t) ?? 0 for t in (std.sys.Env.arg(6) ?? "0").split(",")]
+    let from = arg_num(7, 0)
+    let debug = std.sys.Env.arg(8) is .Some(_)
+    hem.boot(hem.sdl.INIT_VIDEO)?
+    let d = hem.gpu.open(0)?
+    let font = hem.font.build()
+    let level = hem.sim.yard()
+    let r = hem.render.new(d, dir, hem.sdl.FMT_RGBA8, font, level)?
+    let s = hem.stage.Stage.new(move level, move font)
+    let night = arg_num(9, 0).to_u32()
+    if night > 0 {
+        s.w.night = night
+        s.w.muster()
+    }
+    s.ink = arg_num(10, 1).to_u32()
+    s.hero = arg_num(11, 1).to_u32()
+    s.w.p.flair = arg_num(12, 1) != 0
+    let t = hem.gpu.target(d, w, h, hem.sdl.FMT_RGBA8)?
+    let rows = (shots.len() + cols - 1) / cols
+    let gw = w.to_u64() * cols
+    let grid: Vec<u8> = Vec.filled(gw * h.to_u64() * rows * 4, 255)
+    let next: u64 = 0
+    for st in parse(log) {
+        for _ in 0..st.ticks {
+            s.tick(st.inp)
+            if s.w.tick > from {
+                for e in s.w.events {
+                    if caption(e.kind) is .Some(c) {
+                        let to = e.pos.sub(s.w.p.pos)
+                        let side = if to.length() < 1.0 { "" } else {
+                            let a = hem.sim.wrap(hem.sim.yaw_of(to) - s.w.cam.yaw)
+                            if a.abs() < 0.6 { " ahead" } else if a.abs() > 2.4 { " behind" } else if a > 0.0 { " to the left" } else { " to the right" }
+                        }
+                        say("heard at ${s.w.time}s: $c$side")
+                    }
+                }
+            }
+            while next < shots.len() && shots[next] == s.w.tick {
+                let v = s.compose(1.0, w, h, .Keys)
+                let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+                r.frame(cmd, t.tex, w, h, v, s.scene, s.ui.q)?
+                let _ = hem.sdl.Sdl.submit(cmd)
+                let px = hem.gpu.read_back(d, t)?
+                let ox = (next % cols) * w.to_u64()
+                let oy = (next / cols) * h.to_u64()
+                let line = w.to_u64() * 4
+                for y in 0..h.to_u64() {
+                    let a = ((oy + y) * gw + ox) * 4
+                    for x in 0..line { grid[a + x] = px[y * line + x] }
+                }
+                if debug {
+                    say("tick ${s.w.tick} pos ${s.w.p.pos.x} ${s.w.p.pos.z} yaw ${s.w.p.yaw} hp ${s.w.p.hp} stam ${s.w.p.stam} state ${s.w.p.state} kills ${s.w.kills}")
+                    for f in s.w.foes { say("   foe ${f.pos.x} ${f.pos.z} ${f.state} hp ${f.hp}") }
+                }
+                next += 1
+            }
+        }
+    }
+    save(out, gw.to_u32(), (h.to_u64() * rows).to_u32(), move grid)?
+}
+
+/// `--film LOG OUT W H FROM TO STEP INK HERO FLAIR [NEAR [HIGH [TURN [AROUND [AIM [ARM [LONG [WORDS]]]]]]]]`: every STEPth tick as raw RGBA frames,
+/// one after another in OUT. With NEAR, the eye circles the lead that many metres off instead, HIGH up,
+/// moving TURN radians a second from AROUND.
+pub fn film(dir: str) needs { hem.sdl.Sdl, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { hem.gpu.GpuError } {
+    let log = try { std.sys.Fs.read_text(std.sys.Env.arg(1) ?? "")? } catch { _ => fail want("cannot read the input log") }
+    let out = std.sys.Env.arg(2) ?? "out/film.rgba"
+    let w = arg_num(3, 960).to_u32()
+    let h = arg_num(4, 600).to_u32()
+    let from = arg_num(5, 0)
+    let to = arg_num(6, 240)
+    let step = std.num.max(1, arg_num(7, 4))
+    hem.boot(hem.sdl.INIT_VIDEO)?
+    let d = hem.gpu.open(0)?
+    let font = hem.font.build()
+    let level = hem.sim.yard()
+    let r = hem.render.new(d, dir, hem.sdl.FMT_RGBA8, font, level)?
+    let s = hem.stage.Stage.new(move level, move font)
+    s.ink = arg_num(8, 1).to_u32()
+    s.hero = arg_num(9, 1).to_u32()
+    s.w.p.flair = arg_num(10, 1) != 0
+    let near = arg_f32(11, 0.0)
+    let high = arg_f32(12, 1.2)
+    let turn = arg_f32(13, 0.0)
+    let around = arg_f32(14, 0.0)
+    let aim = arg_f32(15, 1.08)
+    s.w.p.arm = arg_num(16, 1).to_u32()
+    s.w.p.form = arg_num(17, 0).to_u32()
+    s.w.p.fold = s.w.p.form.to_f32()
+    let t = hem.gpu.target(d, w, h, hem.sdl.FMT_RGBA8)?
+    let words = std.sys.Env.arg(18) ?? ""
+    let film: Vec<u8> = []
+    for st in parse(log) {
+        for _ in 0..st.ticks {
+            s.tick(st.inp)
+            let k = s.w.tick
+            if k < from || k >= to || (k - from) % step != 0 { continue }
+            if near > 0.0 {
+                let a = around + turn * (k - from).to_f32() * hem.sim.DT
+                let mid = s.w.p.pos.add(math.Vec3.new(0.0, aim, 0.0))
+                let eye = mid.add(math.Vec3.new(std.f32.sin(a) * near, high - aim, std.f32.cos(a) * near))
+                s.look_from(eye, mid.sub(eye).normalize_or_zero())
+            }
+            let v = s.compose(1.0, w, h, .Keys)
+            if near > 0.0 { s.ui.q.clear() }
+            if words != "" { s.caption(words, w.to_f32(), h.to_f32(), 1.0) }
+            let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+            r.frame(cmd, t.tex, w, h, v, s.scene, s.ui.q)?
+            let _ = hem.sdl.Sdl.submit(cmd)
+            for b in hem.gpu.read_back(d, t)? { film.push(b) }
+        }
+    }
+    try { std.sys.Fs.write_atomic(out, film)? } catch { _ => fail want("cannot write $out") }
+}
+priv fn arg_f32(i: u64, other: f32) -> f32 needs { std.sys.Env } { std.num.parse_f32(std.sys.Env.arg(i) ?? "") ?? other }
+
+priv fn save(path: str, w: u32, h: u32, move pixels: Vec<u8>) needs { std.sys.Fs } fails { hem.gpu.GpuError } {
+    for i in 0..(pixels.len() / 4) { pixels[i * 4 + 3] = 255 }
+    let png = try { image.png_encode(image.Image { w, h, pixels })? } catch { _ => fail want("cannot encode the picture") }
+    try { std.sys.Fs.write_atomic(path, png)? } catch { _ => fail want("cannot write $path") }
+}
+
+pub fn glyphs(path: str) needs { std.sys.Fs } fails { hem.gpu.GpuError } {
+    let f = hem.font.build()
+    let px: Vec<u8> = []
+    for v in f.pixels {
+        let c: u8 = if v > 127 { 255 } else { v / 2 }
+        for _ in 0..4u64 { px.push(c) }
+    }
+    save(path, (hem.font.CELL * hem.font.COLS).to_u32(), (hem.font.CELL * hem.font.ROWS).to_u32(), move px)?
+}
+
+/// Writes every effect as raw 48 kHz mono floats, for measuring.
+pub fn sounds(dir: str) needs { std.sys.Fs } fails { hem.gpu.GpuError } {
+    for i in 0..hem.snd.COUNT {
+        let b: Vec<u8> = []
+        for v in hem.snd.make(i, 0) { for k in 0..4u64 { b.push(((v.to_bits() >> (k * 8).to_u32()) & 255).to_u8()) } }
+        try { std.sys.Fs.write_atomic("$dir/$i.f32", b)? } catch { _ => fail want("cannot write $dir") }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("$line\n")? } catch { _ => {} } }

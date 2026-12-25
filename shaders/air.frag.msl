@@ -1,0 +1,213 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template <typename T>
+static inline depth2d<T> spvDepthCast(texture2d<T> t)
+{
+    return reinterpret_cast<thread const depth2d<T> &>(t);
+}
+
+template <typename T>
+static inline depth2d_array<T> spvDepthCast(texture2d_array<T> t)
+{
+    return reinterpret_cast<thread const depth2d_array<T> &>(t);
+}
+
+template <typename T>
+static inline depthcube<T> spvDepthCast(texturecube<T> t)
+{
+    return reinterpret_cast<thread const depthcube<T> &>(t);
+}
+
+template <typename T>
+static inline depthcube_array<T> spvDepthCast(texturecube_array<T> t)
+{
+    return reinterpret_cast<thread const depthcube_array<T> &>(t);
+}
+
+struct FrameU
+{
+    float4x4 vp;
+    float4x4 svp;
+    float4x4 inv;
+    float4 cam;
+    float4 sun;
+    float4 misc;
+    float4 moon;
+    float4 lights[32];
+};
+
+struct main0_out
+{
+    float4 o_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 i_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float ign(thread const float2& p)
+{
+    return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+}
+
+static inline __attribute__((always_inline))
+float3 haze_tint(thread const float& blood)
+{
+    return mix(float3(0.012500000186264514923095703125, 0.01750000007450580596923828125, 0.0320000015199184417724609375), float3(0.034000001847743988037109375, 0.004999999888241291046142578125, 0.0074999998323619365692138671875), float3(blood));
+}
+
+static inline __attribute__((always_inline))
+float h21(thread const float2& p)
+{
+    float3 q = fract(p.xyx * 0.103100001811981201171875);
+    q += float3(dot(q, q.yzx + float3(33.3300018310546875)));
+    return fract((q.x + q.y) * q.z);
+}
+
+static inline __attribute__((always_inline))
+float vnoise(thread const float2& p)
+{
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = (f * f) * (float2(3.0) - (f * 2.0));
+    float2 param = i;
+    float2 param_1 = i + float2(1.0, 0.0);
+    float2 param_2 = i + float2(0.0, 1.0);
+    float2 param_3 = i + float2(1.0);
+    return mix(mix(h21(param), h21(param_1), f.x), mix(h21(param_2), h21(param_3), f.x), f.y);
+}
+
+static inline __attribute__((always_inline))
+float mist(thread const float3& p, constant FrameU& u)
+{
+    float t = u.misc.x;
+    float2 param = ((p.xz * 0.23000000417232513427734375) + float2(t * 0.100000001490116119384765625, t * 0.0500000007450580596923828125)) + float2(p.y * 0.300000011920928955078125);
+    float2 param_1 = ((p.xz * 0.709999978542327880859375) - float2(t * 0.12999999523162841796875, 0.0)) + float2(p.y * 0.89999997615814208984375);
+    float n = (vnoise(param) * 0.64999997615814208984375) + (vnoise(param_1) * 0.3499999940395355224609375);
+    return (0.0074999998323619365692138671875 + ((0.07500000298023223876953125 * exp((-fast::max(p.y, 0.0)) * 0.85000002384185791015625)) * smoothstep(0.25, 0.85000002384185791015625, n))) + (0.0130000002682209014892578125 * exp((-fast::max(p.y, 0.0)) * 0.1599999964237213134765625));
+}
+
+static inline __attribute__((always_inline))
+float shadow_at(texture2d<float> m, sampler mSmplr, thread const float4x4& svp, thread const float3& w, thread const float3& n, thread const float& rot, thread const int& taps, thread const float& wide)
+{
+    float4 h = svp * float4(w + (n * 0.0350000001490116119384765625), 1.0);
+    float3 p = h.xyz / float3(h.w);
+    float2 uv = float2((p.x * 0.5) + 0.5, 0.5 - (p.y * 0.5));
+    bool _185 = uv.x < 0.0;
+    bool _192;
+    if (!_185)
+    {
+        _192 = uv.y < 0.0;
+    }
+    else
+    {
+        _192 = _185;
+    }
+    bool _199;
+    if (!_192)
+    {
+        _199 = uv.x > 1.0;
+    }
+    else
+    {
+        _199 = _192;
+    }
+    bool _206;
+    if (!_199)
+    {
+        _206 = uv.y > 1.0;
+    }
+    else
+    {
+        _206 = _199;
+    }
+    bool _213;
+    if (!_206)
+    {
+        _213 = p.z > 1.0;
+    }
+    else
+    {
+        _213 = _206;
+    }
+    if (_213)
+    {
+        return 1.0;
+    }
+    float s = 0.0;
+    for (int i = 0; i < taps; i++)
+    {
+        float r = sqrt((float(i) + 0.5) / float(taps));
+        float a = (float(i) * 2.399960041046142578125) + rot;
+        float3 _261 = float3(uv + ((float2(cos(a), sin(a)) * r) * wide), p.z - 0.0007999999797903001308441162109375);
+        s += spvDepthCast(m).sample_compare(mSmplr, _261.xy, _261.z);
+    }
+    return s / float(taps);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant FrameU& u [[buffer(0)]], texture2d<float> dist_map [[texture(0)]], texture2d<float> shadow_map [[texture(1)]], sampler dist_mapSmplr [[sampler(0)]], sampler shadow_mapSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float4 h = u.inv * float4((in.i_uv.x * 2.0) - 1.0, 1.0 - (in.i_uv.y * 2.0), 1.0, 1.0);
+    float3 d = fast::normalize((h.xyz / float3(h.w)) - u.cam.xyz);
+    float full = dist_map.sample(dist_mapSmplr, (in.i_uv - (float2(0.5) / float2(int2(dist_map.get_width(), dist_map.get_height()))))).x;
+    float end = fast::min(full, 46.0);
+    float blood = u.cam.w;
+    float2 param = gl_FragCoord.xy;
+    float j = ign(param);
+    float keep = 1.0;
+    float3 sum = float3(0.0);
+    float mu = dot(d, u.sun.xyz);
+    float g = 0.62000000476837158203125;
+    float phase = 0.300000011920928955078125 + (((0.699999988079071044921875 * (1.0 - (g * g))) / powr((1.0 + (g * g)) - ((2.0 * g) * mu), 1.5)) * 0.300000011920928955078125);
+    float3 moon = (mix(float3(0.5, 0.63999998569488525390625, 1.0), float3(1.0, 0.119999997317790985107421875, 0.070000000298023223876953125), float3(blood)) * 0.300000011920928955078125) * phase;
+    float param_1 = blood;
+    float3 amb = haze_tint(param_1) * 1.0;
+    float a = 0.0;
+    for (int i = 0; i < 28; i++)
+    {
+        float b = end * powr((float(i) + 1.0) / 28.0, 1.60000002384185791015625);
+        float s = b - a;
+        float3 p = u.cam.xyz + (d * (a + (s * j)));
+        float3 param_2 = p;
+        float dens = mist(param_2, u) * u.misc.w;
+        float k = exp((-dens) * s);
+        float4x4 param_3 = u.svp;
+        float3 param_4 = p;
+        float3 param_5 = float3(0.0);
+        float param_6 = j * 6.280000209808349609375;
+        int param_7 = 1;
+        float param_8 = 0.000600000028498470783233642578125;
+        float3 l = amb + (moon * shadow_at(shadow_map, shadow_mapSmplr, param_3, param_4, param_5, param_6, param_7, param_8));
+        for (int q = 0; q < int(u.misc.y); q++)
+        {
+            float4 e = u.lights[q * 2];
+            float3 o = e.xyz - p;
+            float r2 = dot(o, o);
+            if (r2 < (e.w * e.w))
+            {
+                float w = 1.0 - (r2 / (e.w * e.w));
+                l += ((((u.lights[(q * 2) + 1].xyz * w) * w) / float3(0.5 + r2)) * 0.085000000894069671630859375);
+            }
+        }
+        sum += (l * (keep * (1.0 - k)));
+        keep *= k;
+        a = b;
+    }
+    if ((full > 46.0) && (full < 900.0))
+    {
+        float k_1 = exp((-(full - 46.0)) * 0.00850000046193599700927734375);
+        sum += (((amb * 1.14999997615814208984375) + (moon * 0.100000001490116119384765625)) * (keep * (1.0 - k_1)));
+        keep *= k_1;
+    }
+    out.o_color = float4(sum, keep);
+    return out;
+}
+

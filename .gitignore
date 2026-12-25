@@ -1,0 +1,7 @@
+.blood/
+build/
+out/
+*.dSYM/
+.DS_Store
+native/
+.release/

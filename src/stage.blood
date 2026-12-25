@@ -1,0 +1,191 @@
+/// Everything that follows the simulation around: effects, HUD, and the blend between ticks.
+namespace hem.stage
+
+pub struct Stage {
+    pub w: hem.sim.World
+    pub fx: hem.fx.Fx
+    pub hud: hem.hud.Hud
+    pub scene: hem.draw.Scene
+    pub ui: hem.ui.Ui
+    /// Hunter first, then foes, for the last two ticks.
+    prev: Vec<hem.draw.Body>
+    cur: Vec<hem.draw.Body>
+    eye0: math.Vec3
+    eye1: math.Vec3
+    dir0: math.Vec3
+    dir1: math.Vec3
+    pub shake: f32 = 1.0
+    wear: hem.cloth.Wear
+    /// Which lead, and which hand draws them.
+    pub hero: u32 = 1
+    pub ink: u32 = 1
+    /// Prints of the lead mid-dodge, with their ages.
+    ghosts: Vec<(hem.draw.Body, f32)>
+    punch: f32 = 0.0
+    /// How far the weapon's wheels and hands have gone round, and how fast.
+    turn: f32 = 0.0
+    whirl: f32 = 0.0
+    /// Time left to show the name of a weapon just picked.
+    named: f32 = 0.0
+}
+
+/// A caption cut from paper: ink on a pale strip, low in the middle.
+pub fn Stage.caption(mut s: Stage, words: str, w: f32, h: f32, k: f32) {
+    let size = h * 0.040
+    let wide = s.ui.measure(words, size, 0.14)
+    let y = h * 0.885
+    s.ui.rect((w - wide) * 0.5 - size * 0.9, y - size * 0.55, wide + size * 1.8, size * 1.9, 0.0, hem.ui.Rgba { r: 0.03, g: 0.025, b: 0.03, a: 0.92 * k })
+    s.ui.text_mid(words, w * 0.5, y, size, 0.14, hem.ui.Rgba { r: 0.95, g: 0.92, b: 0.86, a: k })
+}
+
+pub fn Stage.new(move level: hem.sim.Level, move font: hem.font.Font) -> Stage {
+    let w = hem.sim.World.new(move level)
+    let (e, d) = w.view(0.0)
+    let s = Stage { w, fx: hem.fx.Fx.new(), hud: hem.hud.Hud {}, scene: hem.draw.Scene.new(), ui: hem.ui.Ui { q: [], font }, prev: [], cur: [], eye0: e, eye1: e, dir0: d, dir1: d, wear: hem.cloth.new(1), ghosts: [] }
+    s.cur = bodies(s.w)
+    s.prev = s.cur.clone()
+    s
+}
+
+priv fn bodies(w: hem.sim.World) -> Vec<hem.draw.Body> {
+    let v = [hem.fx.hero_body(w, 0)]
+    for f in w.foes {
+        let b = hem.fx.foe_body(f)
+        b.rage = redness(w)
+        b.look = v.len().to_u32() - 1
+        v.push(b)
+    }
+    v
+}
+/// How far the moon has turned: not at all on the first night, wholly by the third.
+priv fn redness(w: hem.sim.World) -> f32 { std.f32.min(1.0, w.night.to_f32() * 0.65) }
+
+pub fn Stage.tick(mut s: Stage, inp: hem.sim.Input) {
+    s.w.step(inp)
+    s.fx.hero = s.hero
+    s.fx.step(s.w)
+    s.hud.step(s.w)
+    s.prev = s.cur.clone()
+    s.cur = bodies(s.w)
+    s.cur[0].hero = s.hero
+    // clock hands tick; a wheel idles, rolls with the ground at a run, and screams in a blow
+    let sp = s.w.p.vel.length()
+    let want: f32 = if s.w.p.arm != hem.arms.ROSE { 2.0 } else if s.w.p.state == .Attack { 26.0 } else { 0.8 + sp * 2.2 }
+    s.whirl += (want - s.whirl) * (if want > s.whirl { 0.10 } else { 0.018 })
+    if s.w.stop <= 0.0 { s.turn += (if s.w.p.arm == hem.arms.ROSE { s.whirl } else { want }) * hem.sim.DT }
+    s.cur[0].turn = s.turn
+    if s.wear.hero != s.hero { s.wear = hem.cloth.new(s.hero) }
+    s.ghosts = [(g.0, g.1 + hem.sim.DT) for g in s.ghosts if g.1 < 0.20]
+    if s.w.p.flair && s.w.p.state == .Dodge && s.w.tick % 13 == 0 { s.ghosts.push((s.cur[0], 0.0)) }
+    // while time is held by a blow, so is the cloth
+    if s.w.stop <= 0.0 { s.wear.step(s.cur[0], s.w.time) }
+    s.punch = std.f32.max(0.0, s.punch - hem.sim.DT * 3.2)
+    s.named = std.f32.max(0.0, s.named - hem.sim.DT)
+    for e in s.w.events {
+        let k: f32 = match e.kind {
+            .Parry | .GoreOut | .Die => 1.0
+            .HurtHeavy | .Gore => 0.8
+            .HitHeavy => 0.55
+            .Hurt => 0.45
+            .FoeDie => 0.40
+            _ => 0.0
+        }
+        s.punch = std.f32.max(s.punch, k)
+    }
+    s.eye0 = s.eye1
+    s.dir0 = s.dir1
+    let (e, d) = s.w.view(s.shake)
+    s.eye1 = e
+    s.dir1 = d
+    // a respawn is a cut, not a flight
+    if e.sub(s.eye0).length() > 1.5 {
+        s.eye0 = e
+        s.dir0 = d
+    }
+}
+
+/// Tries on a look: 1-4 pick the weapon, 5-7 the lead, 8 the next ink, 9 the first hunter's way of moving.
+pub fn Stage.wear_look(mut s: Stage, digit: u32) {
+    if digit >= 1 && digit <= hem.arms.COUNT {
+        s.w.p.arm = digit
+        s.named = 1.8
+    }
+    if digit >= 5 && digit <= 7 { s.hero = digit - 4 }
+    if digit == 8 { s.ink = (s.ink + 1) % 4 }
+    if digit == 9 { s.w.p.flair = !s.w.p.flair }
+}
+/// Puts the eye somewhere of its own for one frame.
+pub fn Stage.look_from(mut s: Stage, eye: math.Vec3, dir: math.Vec3) {
+    s.eye0 = eye
+    s.eye1 = eye
+    s.dir0 = dir
+    s.dir1 = dir
+}
+
+/// Fills the scene and UI for a frame `t` of the way from the last tick to this one.
+pub fn Stage.compose(mut s: Stage, t: f32, w: u32, h: u32, pad: hem.hud.Pad) -> hem.render.View {
+    let eye = s.eye0.lerp(s.eye1, t)
+    let dir = s.dir0.lerp(s.dir1, t).normalize_or_zero()
+    let hero = s.prev[0].mix(s.cur[0], t)
+    s.scene.clear()
+    s.scene.cam_f = dir
+    s.scene.cam_r = dir.cross(math.Vec3.new(0.0, 1.0, 0.0)).normalize_or_zero()
+    s.scene.cam_u = s.scene.cam_r.cross(dir)
+    s.scene.level(s.w.level, s.w.time, eye)
+    s.scene.motes(s.w.time, eye)
+    // a camera pressed against the hunter's back would show only coat
+    if eye.sub(hero.pos.add(math.Vec3.new(0.0, 1.62, 0.0))).length() > 0.85 {
+        s.scene.hunter(hero)
+        s.wear.draw(t, mut s.scene.cloth)
+        // never between the eye and the one you are steering
+        let own = eye.sub(hero.pos).length()
+        for g in s.ghosts { if g.1 > 0.03 && g.0.pos.sub(hero.pos).length() > 0.60 && eye.sub(g.0.pos).length() > own - 0.10 { s.scene.ghost(g.0, 1.0 - g.1 / 0.20) } }
+    }
+    for i in 1..s.cur.len() {
+        let b = if s.prev.len() == s.cur.len() { s.prev[i].mix(s.cur[i], t) } else { s.cur[i] }
+        // anyone standing between the eye and the hunter would hide the fight
+        let to = b.pos.add(math.Vec3.new(0.0, 1.1, 0.0)).sub(eye)
+        let ahead = to.dot(dir)
+        let aside = to.sub(dir.scale(ahead)).length()
+        let blocks = s.w.cam.lift < 0.3 && ahead < s.w.cam.dist * 0.62 && aside < 0.75 && s.w.p.state != .Dead
+        // it can still hurt you, so it thins out rather than vanishing
+        s.scene.fade = if blocks { 0.30 } else { 1.0 }
+        if b.sink < 0.6 { s.scene.villager(b) }
+    }
+    s.scene.fade = 1.0
+    s.fx.draw(mut s.scene)
+    let lights: Vec<hem.sim.Lamp> = []
+    for f in s.fx.flashes {
+        let k = f.life / f.span
+        if lights.len() < 3 { lights.push(hem.sim.Lamp { pos: f.pos, r: f.c.r * k, g: f.c.g * k, b: f.c.b * k, range: f.range }) }
+    }
+    // then the nearest lamps
+    let used: Vec<bool> = Vec.filled(s.w.level.lamps.len(), false)
+    while lights.len() < hem.render.LIGHTS {
+        let best: Option<u64> = .None
+        let near = 1000.0
+        for i in 0..used.len() {
+            let d = s.w.level.lamps[i].pos.sub(hero.pos).length()
+            if !used[i] && d < near {
+                near = d
+                best = .Some(i)
+            }
+        }
+        match best {
+            .Some(i) => {
+                used[i] = true
+                let l = s.w.level.lamps[i]
+                let k = hem.draw.flicker(s.w.time, i)
+                lights.push(hem.sim.Lamp { pos: l.pos, r: l.r * k, g: l.g * k, b: l.b * k, range: l.range })
+            }
+            .None => { break }
+        }
+    }
+    let dying: f32 = if s.w.p.state == .Dead { std.f32.min(0.8, s.w.p.t * 0.8) } else { 0.0 }
+    let low: f32 = if s.w.p.hp < 32.0 { 0.22 } else { 0.0 }
+    let v = hem.render.View { eye, dir, fov: s.w.cam.fov, focus: hero.pos, hurt: std.f32.min(1.0, s.hud.hurt * 0.5 + low), desat: dying, fade: s.w.fade, blood: redness(s.w), punch: s.punch * s.shake, time: s.w.time, ink: s.ink, lights }
+    s.ui.begin(w.to_f32(), h.to_f32())
+    s.hud.draw(mut s.ui, s.w, hem.render.projection(v, w.to_f32() / h.to_f32()), pad)
+    if s.named > 0.0 { s.caption(hem.arms.name(s.w.p.arm), w.to_f32(), h.to_f32(), std.f32.min(1.0, s.named * 3.0)) }
+    v
+}

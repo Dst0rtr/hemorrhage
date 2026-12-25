@@ -1,0 +1,324 @@
+/// SDL3 bindings: the game's whole native surface. Pointers and opaque handles cross as `u64`
+/// (0 is NULL); every struct mirrors SDL 3.2's 64-bit layout.
+namespace hem.sdl
+
+// ---- constants ----
+pub const INIT_AUDIO: u32 = 0x10
+pub const INIT_VIDEO: u32 = 0x20
+pub const INIT_GAMEPAD: u32 = 0x2000
+pub const WINDOW_FULLSCREEN: u64 = 0x1
+pub const WINDOW_RESIZABLE: u64 = 0x20
+pub const WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000
+
+pub const SHADERFORMAT_SPIRV: u32 = 2
+pub const SHADERFORMAT_MSL: u32 = 16
+
+pub const FMT_R8: u32 = 2
+pub const FMT_RGBA8: u32 = 4
+pub const FMT_R16F: u32 = 27
+pub const FMT_RG16F: u32 = 28
+pub const FMT_RGBA16F: u32 = 29
+pub const FMT_R32F: u32 = 30
+pub const FMT_R11G11B10F: u32 = 33
+pub const FMT_D32F: u32 = 60
+
+pub const USAGE_SAMPLER: u32 = 1
+pub const USAGE_COLOR: u32 = 2
+pub const USAGE_DEPTH: u32 = 4
+
+pub const BUF_VERTEX: u32 = 1
+pub const BUF_INDEX: u32 = 2
+pub const BUF_STORAGE: u32 = 8
+
+pub const LOAD: u32 = 0
+pub const CLEAR: u32 = 1
+pub const DONT_CARE: u32 = 2
+
+pub const EV_QUIT: u32 = 0x100
+pub const EV_FOCUS_LOST: u32 = 0x20F
+pub const EV_KEY_DOWN: u32 = 0x300
+pub const EV_KEY_UP: u32 = 0x301
+pub const EV_MOUSE_MOTION: u32 = 0x400
+pub const EV_MOUSE_DOWN: u32 = 0x401
+pub const EV_MOUSE_UP: u32 = 0x402
+pub const EV_MOUSE_WHEEL: u32 = 0x403
+pub const EV_PAD_AXIS: u32 = 0x650
+pub const EV_PAD_DOWN: u32 = 0x651
+pub const EV_PAD_UP: u32 = 0x652
+pub const EV_PAD_ADDED: u32 = 0x653
+pub const EV_PAD_REMOVED: u32 = 0x654
+
+// ---- structs ----
+@repr(C) @derive(Copy)
+pub struct ShaderInfo {
+    pub code_size: u64
+    pub code: u64
+    pub entry: u64
+    pub format: u32
+    pub stage: u32
+    pub samplers: u32 = 0
+    pub storage_textures: u32 = 0
+    pub storage_buffers: u32 = 0
+    pub uniform_buffers: u32 = 0
+    pub props: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Blend {
+    pub src_color: u32 = 0
+    pub dst_color: u32 = 0
+    pub color_op: u32 = 0
+    pub src_alpha: u32 = 0
+    pub dst_alpha: u32 = 0
+    pub alpha_op: u32 = 0
+    pub write_mask: u8 = 0
+    pub enable: bool = false
+    pub enable_mask: bool = false
+    pub pad1: u8 = 0
+    pub pad2: u8 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct ColorDesc { pub format: u32, pub blend: Blend }
+
+@repr(C) @derive(Copy)
+pub struct StencilOp { pub fail_op: u32 = 0, pub pass_op: u32 = 0, pub depth_fail: u32 = 0, pub compare: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct PipelineInfo {
+    pub vs: u64
+    pub fs: u64
+    // vertex input: always empty, the shaders pull vertices from storage buffers
+    pub vb_desc: u64 = 0
+    pub num_vb: u32 = 0
+    pub va_desc: u64 = 0
+    pub num_va: u32 = 0
+    // C pads the nested vertex-input struct to 8 bytes; flattened here, the gap must be spelled out
+    pub va_pad: u32 = 0
+    pub primitive: u32 = 0
+    // rasterizer
+    pub fill: u32 = 0
+    pub cull: u32 = 0
+    pub front: u32 = 0
+    pub bias_const: f32 = 0.0
+    pub bias_clamp: f32 = 0.0
+    pub bias_slope: f32 = 0.0
+    pub bias_on: bool = false
+    pub clip_on: bool = true
+    pub rp1: u8 = 0
+    pub rp2: u8 = 0
+    // multisample
+    pub samples: u32 = 0
+    pub sample_mask: u32 = 0
+    pub mask_on: bool = false
+    pub a2c: bool = false
+    pub mp1: u8 = 0
+    pub mp2: u8 = 0
+    // depth stencil
+    pub depth_compare: u32 = 0
+    pub back: StencilOp
+    pub front_st: StencilOp
+    pub cmp_mask: u8 = 0
+    pub wr_mask: u8 = 0
+    pub depth_test: bool = false
+    pub depth_write: bool = false
+    pub stencil_test: bool = false
+    pub dp1: u8 = 0
+    pub dp2: u8 = 0
+    pub dp3: u8 = 0
+    // targets
+    pub color_descs: u64 = 0
+    pub num_color: u32 = 0
+    pub depth_format: u32 = 0
+    pub has_depth: bool = false
+    pub tp1: u8 = 0
+    pub tp2: u8 = 0
+    pub tp3: u8 = 0
+    pub target_pad: u32 = 0
+    pub props: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct TextureInfo {
+    pub kind: u32 = 0
+    pub format: u32
+    pub usage: u32
+    pub w: u32
+    pub h: u32
+    pub layers: u32 = 1
+    pub levels: u32 = 1
+    pub samples: u32 = 0
+    pub props: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct SamplerInfo {
+    pub min: u32 = 1
+    pub mag: u32 = 1
+    pub mip: u32 = 1
+    pub u: u32 = 2
+    pub v: u32 = 2
+    pub w: u32 = 2
+    pub bias: f32 = 0.0
+    pub aniso: f32 = 1.0
+    pub compare: u32 = 0
+    pub min_lod: f32 = 0.0
+    pub max_lod: f32 = 16.0
+    pub aniso_on: bool = false
+    pub compare_on: bool = false
+    pub p1: u8 = 0
+    pub p2: u8 = 0
+    pub props: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct BufferInfo { pub usage: u32, pub size: u32, pub props: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct ColorTarget {
+    pub texture: u64
+    pub mip: u32 = 0
+    pub layer: u32 = 0
+    pub r: f32 = 0.0
+    pub g: f32 = 0.0
+    pub b: f32 = 0.0
+    pub a: f32 = 0.0
+    pub load: u32 = 1
+    pub store: u32 = 0
+    pub resolve: u64 = 0
+    pub resolve_mip: u32 = 0
+    pub resolve_layer: u32 = 0
+    pub cycle: bool = false
+    pub cycle_resolve: bool = false
+    pub p1: u8 = 0
+    pub p2: u8 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct DepthTarget {
+    pub texture: u64
+    pub clear: f32 = 1.0
+    pub load: u32 = 1
+    pub store: u32 = 0
+    pub st_load: u32 = 2
+    pub st_store: u32 = 1
+    pub cycle: bool = false
+    pub clear_stencil: u8 = 0
+    pub mip: u8 = 0
+    pub layer: u8 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct TexSampler { pub texture: u64, pub sampler: u64 }
+@repr(C) @derive(Copy)
+pub struct BufferBinding { pub buffer: u64, pub offset: u32 = 0 }
+@repr(C) @derive(Copy)
+pub struct BufferRegion { pub buffer: u64, pub offset: u32 = 0, pub size: u32 }
+@repr(C) @derive(Copy)
+pub struct TexTransfer { pub buffer: u64, pub offset: u32 = 0, pub pitch: u32 = 0, pub rows: u32 = 0 }
+@repr(C) @derive(Copy)
+pub struct TexRegion {
+    pub texture: u64
+    pub mip: u32 = 0
+    pub layer: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub z: u32 = 0
+    pub w: u32
+    pub h: u32
+    pub d: u32 = 1
+}
+@repr(C) @derive(Copy)
+pub struct Viewport { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub near: f32 = 0.0, pub far: f32 = 1.0 }
+@repr(C) @derive(Copy)
+pub struct AudioSpec { pub format: u32, pub channels: i32, pub freq: i32 }
+
+/// Every SDL entry point the game uses.
+pub extern service Sdl {
+    fn set_main_ready() = "SDL_SetMainReady"
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn get_error() -> std.ffi.CStr = "SDL_GetError"
+    fn base_path() -> Option<std.ffi.CStr> = "SDL_GetBasePath"
+    fn pref_path(org: std.ffi.CStr, app: std.ffi.CStr) -> Option<std.ffi.CStr> = "SDL_GetPrefPath"
+    fn ticks_ns() -> u64 = "SDL_GetTicksNS"
+    fn delay_ns(ns: u64) = "SDL_DelayNS"
+
+    fn create_window(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy_window(win: u64) = "SDL_DestroyWindow"
+    fn set_fullscreen(win: u64, on: bool) -> bool = "SDL_SetWindowFullscreen"
+    fn set_relative_mouse(win: u64, on: bool) -> bool = "SDL_SetWindowRelativeMouseMode"
+    fn window_size_px(win: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSizeInPixels"
+    fn poll_event(@ptr mut ev: [u64]) -> bool = "SDL_PollEvent"
+
+    fn open_gamepad(id: u32) -> u64 = "SDL_OpenGamepad"
+    fn close_gamepad(pad: u64) = "SDL_CloseGamepad"
+    fn pad_axis(pad: u64, axis: i32) -> i16 = "SDL_GetGamepadAxis"
+    fn pad_button(pad: u64, button: i32) -> bool = "SDL_GetGamepadButton"
+    fn pad_rumble(pad: u64, low: u16, high: u16, ms: u32) -> bool = "SDL_RumbleGamepad"
+    fn pad_type(pad: u64) -> i32 = "SDL_GetGamepadType"
+
+    fn open_audio(dev: u32, spec: AudioSpec, callback: u64, user: u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn resume_audio(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn put_audio(stream: u64, @ptr data: [f32], bytes: i32) -> bool = "SDL_PutAudioStreamData"
+    fn queued_audio(stream: u64) -> i32 = "SDL_GetAudioStreamQueued"
+    fn destroy_audio(stream: u64) = "SDL_DestroyAudioStream"
+
+    fn create_device(formats: u32, debug: bool, name: u64) -> u64 = "SDL_CreateGPUDevice"
+    fn destroy_device(dev: u64) = "SDL_DestroyGPUDevice"
+    fn shader_formats(dev: u64) -> u32 = "SDL_GetGPUShaderFormats"
+    fn claim_window(dev: u64, win: u64) -> bool = "SDL_ClaimWindowForGPUDevice"
+    fn release_window(dev: u64, win: u64) = "SDL_ReleaseWindowFromGPUDevice"
+    fn swapchain_format(dev: u64, win: u64) -> u32 = "SDL_GetGPUSwapchainTextureFormat"
+    fn create_shader(dev: u64, info: ShaderInfo) -> u64 = "SDL_CreateGPUShader"
+    fn release_shader(dev: u64, sh: u64) = "SDL_ReleaseGPUShader"
+    fn create_pipeline(dev: u64, info: PipelineInfo) -> u64 = "SDL_CreateGPUGraphicsPipeline"
+    fn create_texture(dev: u64, info: TextureInfo) -> u64 = "SDL_CreateGPUTexture"
+    fn release_texture(dev: u64, t: u64) = "SDL_ReleaseGPUTexture"
+    fn create_sampler(dev: u64, info: SamplerInfo) -> u64 = "SDL_CreateGPUSampler"
+    fn create_buffer(dev: u64, info: BufferInfo) -> u64 = "SDL_CreateGPUBuffer"
+    fn release_buffer(dev: u64, b: u64) = "SDL_ReleaseGPUBuffer"
+    fn create_transfer(dev: u64, info: BufferInfo) -> u64 = "SDL_CreateGPUTransferBuffer"
+    fn release_transfer(dev: u64, b: u64) = "SDL_ReleaseGPUTransferBuffer"
+    fn map_transfer(dev: u64, b: u64, cycle: bool) -> u64 = "SDL_MapGPUTransferBuffer"
+    fn unmap_transfer(dev: u64, b: u64) = "SDL_UnmapGPUTransferBuffer"
+
+    fn acquire_cmd(dev: u64) -> u64 = "SDL_AcquireGPUCommandBuffer"
+    fn submit(cmd: u64) -> bool = "SDL_SubmitGPUCommandBuffer"
+    fn cancel(cmd: u64) -> bool = "SDL_CancelGPUCommandBuffer"
+    fn wait_idle(dev: u64) -> bool = "SDL_WaitForGPUIdle"
+    fn wait_swapchain(cmd: u64, win: u64, mut tex: u64, mut w: u32, mut h: u32) -> bool = "SDL_WaitAndAcquireGPUSwapchainTexture"
+    fn begin_copy(cmd: u64) -> u64 = "SDL_BeginGPUCopyPass"
+    fn end_copy(p: u64) = "SDL_EndGPUCopyPass"
+    fn upload_buffer(p: u64, src: BufferBinding, dst: BufferRegion, cycle: bool) = "SDL_UploadToGPUBuffer"
+    fn upload_texture(p: u64, src: TexTransfer, dst: TexRegion, cycle: bool) = "SDL_UploadToGPUTexture"
+    fn download_texture(p: u64, src: TexRegion, dst: TexTransfer) = "SDL_DownloadFromGPUTexture"
+    fn gen_mipmaps(cmd: u64, t: u64) = "SDL_GenerateMipmapsForGPUTexture"
+    fn begin_pass(cmd: u64, @ptr colors: [ColorTarget], n: u32, depth: DepthTarget) -> u64 = "SDL_BeginGPURenderPass"
+    fn begin_pass_nodepth(cmd: u64, @ptr colors: [ColorTarget], n: u32, depth: u64) -> u64 = "SDL_BeginGPURenderPass"
+    fn end_pass(p: u64) = "SDL_EndGPURenderPass"
+    fn bind_pipeline(p: u64, pl: u64) = "SDL_BindGPUGraphicsPipeline"
+    fn set_viewport(p: u64, v: Viewport) = "SDL_SetGPUViewport"
+    fn bind_vs_buffers(p: u64, slot: u32, @ptr bufs: [u64], n: u32) = "SDL_BindGPUVertexStorageBuffers"
+    fn bind_fs_buffers(p: u64, slot: u32, @ptr bufs: [u64], n: u32) = "SDL_BindGPUFragmentStorageBuffers"
+    fn bind_fs_samplers(p: u64, slot: u32, @ptr s: [TexSampler], n: u32) = "SDL_BindGPUFragmentSamplers"
+    fn bind_vs_samplers(p: u64, slot: u32, @ptr s: [TexSampler], n: u32) = "SDL_BindGPUVertexSamplers"
+    fn bind_index(p: u64, b: BufferBinding, size: u32) = "SDL_BindGPUIndexBuffer"
+    fn push_vs(cmd: u64, slot: u32, @ptr data: [f32], bytes: u32) = "SDL_PushGPUVertexUniformData"
+    fn push_vs_u32(cmd: u64, slot: u32, @ptr data: [u32], bytes: u32) = "SDL_PushGPUVertexUniformData"
+    fn push_fs(cmd: u64, slot: u32, @ptr data: [f32], bytes: u32) = "SDL_PushGPUFragmentUniformData"
+    fn draw(p: u64, verts: u32, instances: u32, first_vert: u32, first_inst: u32) = "SDL_DrawGPUPrimitives"
+    fn draw_indexed(p: u64, idx: u32, instances: u32, first_idx: u32, voff: i32, first_inst: u32) = "SDL_DrawGPUIndexedPrimitives"
+
+    // A zero-length memmove returns its destination: the address of a slice, with no `std.Unsafe`.
+    // The slice must stay alive while the address is in use.
+    fn addr_u8(@ptr d: [u8], @ptr s: [u8], n: u64) -> u64 = "SDL_memmove"
+    fn addr_desc(@ptr d: [ColorDesc], @ptr s: [ColorDesc], n: u64) -> u64 = "SDL_memmove"
+    // Copies into and out of mapped GPU memory.
+    fn copy_in_u8(dst: u64, @ptr s: [u8], n: u64) -> u64 = "SDL_memcpy"
+    fn copy_in_f32(dst: u64, @ptr s: [f32], n: u64) -> u64 = "SDL_memcpy"
+    fn copy_in_u32(dst: u64, @ptr s: [u32], n: u64) -> u64 = "SDL_memcpy"
+    fn copy_out_u8(@ptr mut d: [u8], src: u64, n: u64) -> u64 = "SDL_memcpy"
+}
+
+pub fn error() -> str needs { Sdl } { Sdl.get_error().to_str() ?? "unknown SDL error" }

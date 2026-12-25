@@ -1,0 +1,330 @@
+/// Clay: bodies are blended from simple solids as a distance field, then skinned with triangles by
+/// surface nets. Every solid hangs off a bone, which is also how each vertex learns what moves it.
+namespace hem.sculpt
+
+const CAP: u32 = 0
+const BOX: u32 = 1
+const ELL: u32 = 2
+const SHELL: u32 = 3
+const BRIM: u32 = 4
+
+@derive(Copy)
+struct Prim {
+    kind: u32
+    o: math.Vec3
+    x: math.Vec3
+    y: math.Vec3
+    z: math.Vec3
+    s: math.Vec3
+    /// Second radius, rounding or thickness, by kind.
+    r: f32
+    /// Depth squeeze, taper or waves, by kind.
+    t: f32
+    /// How softly it melts into what came before.
+    k: f32
+    cut: bool
+    /// Follows its bone alone, never bending.
+    rigid: bool
+    crease: f32
+    bone: u64
+    mat: f32
+    c: hem.draw.Col
+    /// Bounding sphere.
+    bc: math.Vec3
+    br: f32
+}
+
+pub struct Clay {
+    bones: Vec<hem.pose.Bone>
+    prims: Vec<Prim>
+    pub mat: f32 = 6.0
+    pub c: hem.draw.Col
+    pub k: f32 = 0.02
+    pub rigid: bool = false
+    pub cut: bool = false
+    pub crease: f32 = 0.0
+}
+
+pub fn new(bones: [hem.pose.Bone]) -> Clay {
+    let v: Vec<hem.pose.Bone> = []
+    for b in bones { v.push(b) }
+    Clay { bones: v, prims: [], c: hem.draw.rgb(1.0, 1.0, 1.0) }
+}
+pub fn Clay.of(mut c: Clay, mat: f32, r: f32, g: f32, b: f32) {
+    c.mat = mat
+    c.c = hem.draw.rgb(r, g, b)
+}
+
+priv fn Clay.add(mut c: Clay, bone: u64, kind: u32, at: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3, s: math.Vec3, r: f32, t: f32, mid: f32, reach: f32) {
+    let b = c.bones[bone]
+    let o = b.o.add(turn(b, at))
+    let wy = turn(b, y)
+    c.prims.push(Prim { kind, o, x: turn(b, x), y: wy, z: turn(b, z), s, r, t, k: c.k, cut: c.cut, rigid: c.rigid, crease: c.crease, bone, mat: c.mat, c: c.c, bc: o.add(wy.scale(mid)), br: reach })
+}
+priv fn turn(b: hem.pose.Bone, v: math.Vec3) -> math.Vec3 { b.x.scale(v.x).add(b.y.scale(v.y)).add(b.z.scale(v.z)) }
+
+/// A limb from `a` to `b`, `r0` thick thinning to `r1`; `t` squeezes it front to back.
+pub fn Clay.cap(mut c: Clay, bone: u64, a: math.Vec3, b: math.Vec3, r0: f32, r1: f32, t: f32) {
+    let d = b.sub(a)
+    let n = std.f32.max(0.0001, d.length())
+    let y = d.scale(1.0 / n)
+    let side = if y.z.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Z }
+    let x = y.cross(side).normalize_or_zero()
+    c.add(bone, CAP, a, x, y, x.cross(y), math.Vec3.new(r0, n, r1), 0.0, t, n * 0.5, n * 0.5 + std.f32.max(r0, r1))
+}
+/// A rounded box; `taper` narrows its top.
+pub fn Clay.box(mut c: Clay, bone: u64, at: math.Vec3, half: math.Vec3, round: f32, taper: f32) {
+    c.add(bone, BOX, at, math.Vec3.X, math.Vec3.Y, math.Vec3.Z, half, round, taper, 0.0, half.length() * (1.0 + taper.abs()))
+}
+pub fn Clay.ell(mut c: Clay, bone: u64, at: math.Vec3, half: math.Vec3) {
+    c.add(bone, ELL, at, math.Vec3.X, math.Vec3.Y, math.Vec3.Z, half, 0.0, 0.0, 0.0, std.f32.max(half.x, std.f32.max(half.y, half.z)))
+}
+/// A hollow cone of cloth, `r0` at the bottom and `r1` at the top; `t` squeezes it, `wave` ruffles the hem.
+pub fn Clay.shell(mut c: Clay, bone: u64, at: math.Vec3, h: f32, r0: f32, r1: f32, thick: f32, t: f32, wave: f32) {
+    c.add(bone, SHELL, at, math.Vec3.X, math.Vec3.Y, math.Vec3.Z.scale(t), math.Vec3.new(r0, h, r1), thick, wave, h * 0.5, h * 0.5 + std.f32.max(r0, r1) * 1.15 + thick)
+}
+/// A hat brim `r` across whose edge rises and dips `lift` in `n` waves.
+pub fn Clay.brim(mut c: Clay, bone: u64, at: math.Vec3, tilt: f32, r: math.Vec3, thick: f32, lift: f32) {
+    let y = math.Vec3.new(0.0, std.f32.cos(tilt), std.f32.sin(tilt))
+    c.add(bone, BRIM, at, math.Vec3.X, y, math.Vec3.X.cross(y), r, thick, lift, 0.0, std.f32.max(r.x, r.z) * 1.3)
+}
+
+priv fn dist(p: Prim, at: math.Vec3) -> f32 {
+    let d = at.sub(p.o)
+    let x = d.dot(p.x)
+    let y = d.dot(p.y)
+    let z = d.dot(p.z)
+    let o = match p.kind {
+        CAP => {
+            let h = std.f32.max(0.0, std.f32.min(1.0, y / p.s.y))
+            let ey = y - h * p.s.y
+            let ez = z / p.t
+            (std.f32.sqrt(x * x + ey * ey + ez * ez) - (p.s.x + (p.s.z - p.s.x) * h)) * std.f32.min(1.0, p.t)
+        }
+        BOX => {
+            let w = 1.0 - p.t * y / p.s.y
+            let qx = x.abs() - p.s.x * w + p.r
+            let qy = y.abs() - p.s.y + p.r
+            let qz = z.abs() - p.s.z * w + p.r
+            let ox = std.f32.max(0.0, qx)
+            let oy = std.f32.max(0.0, qy)
+            let oz = std.f32.max(0.0, qz)
+            std.f32.sqrt(ox * ox + oy * oy + oz * oz) + std.f32.min(0.0, std.f32.max(qx, std.f32.max(qy, qz))) - p.r
+        }
+        ELL => {
+            let ax = x / p.s.x
+            let ay = y / p.s.y
+            let az = z / p.s.z
+            let k0 = std.f32.sqrt(ax * ax + ay * ay + az * az)
+            let bx = ax / p.s.x
+            let by = ay / p.s.y
+            let bz = az / p.s.z
+            let k1 = std.f32.sqrt(bx * bx + by * by + bz * bz)
+            if k1 < 0.0001 { -std.f32.min(p.s.x, std.f32.min(p.s.y, p.s.z)) } else { k0 * (k0 - 1.0) / k1 }
+        }
+        SHELL => {
+            let u = std.f32.max(0.0, std.f32.min(1.0, y / p.s.y))
+            // `z` was squeezed when the frame was built; undo it twice to stretch the ring
+            let zz = z / p.z.length_sq() * 1.0
+            let q = zz * p.z.length()
+            let ang = std.f32.atan2(q, x)
+            let ring = (p.s.x + (p.s.z - p.s.x) * u) * (1.0 + p.t * (1.0 - u) * (std.f32.sin(ang * 9.0) * 0.6 + std.f32.sin(ang * 5.0 + 1.3) * 0.4))
+            let zr = zz
+            let rad = std.f32.sqrt(x * x + zr * zr)
+            let side = (rad - ring).abs() * 0.85 - p.r
+            let cap = (y - p.s.y * 0.5).abs() - p.s.y * 0.5
+            std.f32.max(side, cap)
+        }
+        _ => {
+            let rx = x / p.s.x
+            let rz = z / p.s.z
+            let e = std.f32.sqrt(rx * rx + rz * rz)
+            // sides curl up, front and back dip
+            let up = p.t * e * e * (if e > 0.001 { (rx * rx - rz * rz * 0.45) / (e * e) } else { 0.0 })
+            let sheet = (y - up).abs() * 0.8 - p.r
+            std.f32.max(sheet, (e - 1.0) * std.f32.min(p.s.x, p.s.z))
+        }
+    }
+    if p.crease != 0.0 {
+        o + p.crease * (std.f32.sin(at.x * 41.0 + std.f32.sin(at.y * 27.0) * 1.9) * std.f32.sin(at.y * 33.0 + at.z * 29.0 + std.f32.sin(at.x * 19.0) * 1.4))
+    } else { o }
+}
+
+/// The blended surface: signed distance at `at`.
+priv fn field(ps: [Prim], at: math.Vec3) -> f32 {
+    let d: f32 = 1.0
+    for p in ps {
+        let far = at.sub(p.bc).length() - p.br
+        if p.cut {
+            if -far < d - p.k { continue }
+            let e = -dist(p, at)
+            let h = std.f32.max(p.k - (d - e).abs(), 0.0) / p.k
+            d = std.f32.max(d, e) + h * h * p.k * 0.25
+        } else {
+            if far > d + p.k { continue }
+            let e = dist(p, at)
+            let h = std.f32.max(p.k - (d - e).abs(), 0.0) / p.k
+            d = std.f32.min(d, e) - h * h * p.k * 0.25
+        }
+    }
+    d
+}
+
+const BLOCK: u64 = 8
+
+/// Turns the clay into triangles with cells `cell` metres across.
+pub fn Clay.fire(c: Clay, cell: f32) -> hem.mesh.Mesh needs { std.tasks.Tasks } {
+    let ps = c.prims[..]
+    let lo = math.Vec3.new(1000.0, 1000.0, 1000.0)
+    let hi = lo.scale(-1.0)
+    for p in ps {
+        if p.cut { continue }
+        let r = math.Vec3.new(p.br, p.br, p.br)
+        lo = lo.min(p.bc.sub(r))
+        hi = hi.max(p.bc.add(r))
+    }
+    let pad = cell * 3.0
+    lo = lo.sub(math.Vec3.new(pad, pad, pad))
+    let nx = ((hi.x - lo.x + pad) / cell).to_u64() + 2
+    let ny = ((hi.y - lo.y + pad) / cell).to_u64() + 2
+    let nz = ((hi.z - lo.z + pad) / cell).to_u64() + 2
+    let bx = nx / BLOCK + 1
+    let by = ny / BLOCK + 1
+    // slabs of blocks, in parallel; blocks far from the surface are filled with one sample
+    let slabs: Vec<u64> = [z for z in 0..(nz / BLOCK + 1)]
+    let half = cell * BLOCK.to_f32() * 0.5
+    let done = std.tasks.par_map_dynamic(slabs, 1, |s| {
+        let deep = std.num.min(BLOCK, nz - std.num.min(nz, s * BLOCK))
+        let out: Vec<f32> = Vec.filled(nx * ny * deep, 1.0)
+        for j in 0..by {
+            for i in 0..bx {
+                let mid = lo.add(math.Vec3.new(i.to_f32() * 2.0 + 1.0, j.to_f32() * 2.0 + 1.0, s.to_f32() * 2.0 + 1.0).scale(half))
+                let d = field(ps, mid)
+                let far = d.abs() > half * 3.4
+                for z in 0..deep {
+                    for y in (j * BLOCK)..std.num.min(ny, (j + 1) * BLOCK) {
+                        for x in (i * BLOCK)..std.num.min(nx, (i + 1) * BLOCK) {
+                            out[(z * ny + y) * nx + x] = if far { d } else { field(ps, lo.add(math.Vec3.new(x.to_f32(), y.to_f32(), (s * BLOCK + z).to_f32()).scale(cell))) }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+    let g: Vec<f32> = Vec.with_capacity(nx * ny * nz)
+    for b in done { for f in b { g.push(f) } }
+
+    // one vertex in every cell the surface crosses, at the mean of its edge crossings
+    let at: Vec<math.Vec3> = []
+    let id: Vec<u32> = Vec.filled(nx * ny * nz, 0)
+    let step: [u64; 3] = [1, nx, nx * ny]
+    for z in 0..(nz - 1) {
+        for y in 0..(ny - 1) {
+            for x in 0..(nx - 1) {
+                let n0 = (z * ny + y) * nx + x
+                let inside: u32 = 0
+                for q in 0..8u64 { if g[n0 + (q & 1) + (q >> 1 & 1) * nx + (q >> 2) * nx * ny] < 0.0 { inside += 1 } }
+                if inside == 0 || inside == 8 { continue }
+                let sum = math.Vec3.ZERO
+                let hits: f32 = 0.0
+                for q in 0..8u64 {
+                    for a in 0..3u64 {
+                        if q >> a.to_u32() & 1 != 0 { continue }
+                        let r = q | (1u64 << a)
+                        let d0 = g[n0 + (q & 1) + (q >> 1 & 1) * nx + (q >> 2) * nx * ny]
+                        let d1 = g[n0 + (r & 1) + (r >> 1 & 1) * nx + (r >> 2) * nx * ny]
+                        if (d0 < 0.0) == (d1 < 0.0) { continue }
+                        let t = d0 / (d0 - d1)
+                        let p = math.Vec3.new((q & 1).to_f32(), (q >> 1 & 1).to_f32(), (q >> 2).to_f32())
+                        sum = sum.add(p.add([math.Vec3.X, math.Vec3.Y, math.Vec3.Z][a].scale(t)))
+                        hits += 1.0
+                    }
+                }
+                at.push(lo.add(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).add(sum.scale(1.0 / hits)).scale(cell)))
+                id[n0] = at.len().to_u32()
+            }
+        }
+    }
+    let bones = c.bones.len()
+    let rows: Vec<u64> = [k for k in 0..(at.len() / 256 + 1)]
+    let pts = at[..]
+    let parts = std.tasks.par_map_dynamic(rows, 1, |k| {
+        let out: Vec<f32> = []
+        for i in (k * 256)..std.num.min(pts.len(), (k + 1) * 256) { finish(mut out, ps, pts[i], cell, bones) }
+        out
+    })
+    let m = hem.mesh.new()
+    for p in parts { for f in p { m.v.push(f) } }
+    // a quad across every grid edge that changes sign
+    for z in 1..(nz - 1) {
+        for y in 1..(ny - 1) {
+            for x in 1..(nx - 1) {
+                let n0 = (z * ny + y) * nx + x
+                for a in 0..3u64 {
+                    if (g[n0] < 0.0) == (g[n0 + step[a]] < 0.0) { continue }
+                    let u = step[(a + 1) % 3]
+                    let w = step[(a + 2) % 3]
+                    let q = [id[n0], id[n0 - u], id[n0 - u - w], id[n0 - w]]
+                    if q[0] == 0 || q[1] == 0 || q[2] == 0 || q[3] == 0 { continue }
+                    m.tri(q[0] - 1, q[1] - 1, q[2] - 1)
+                    m.tri(q[0] - 1, q[2] - 1, q[3] - 1)
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Normal, occlusion, colour and bone weights for one surface point.
+priv fn finish(mut out: Vec<f32>, ps: [Prim], p: math.Vec3, cell: f32, bones: u64) {
+    let e = cell * 0.7
+    let n = math.Vec3.new(
+        field(ps, p.add(math.Vec3.new(e, 0.0, 0.0))) - field(ps, p.sub(math.Vec3.new(e, 0.0, 0.0))),
+        field(ps, p.add(math.Vec3.new(0.0, e, 0.0))) - field(ps, p.sub(math.Vec3.new(0.0, e, 0.0))),
+        field(ps, p.add(math.Vec3.new(0.0, 0.0, e))) - field(ps, p.sub(math.Vec3.new(0.0, 0.0, e)))
+    ).normalize_or_zero()
+    let ao: f32 = 0.0
+    for r in [0.02f32, 0.05, 0.10] { ao += std.f32.max(0.0, std.f32.min(1.0, field(ps, p.add(n.scale(r))) / r)) }
+    ao = 0.25 + 0.25 * ao
+    let near: Vec<f32> = Vec.filled(bones, 1000.0)
+    let best: u64 = 0
+    let least: f32 = 1000.0
+    for i in 0..ps.len() {
+        if ps[i].cut { continue }
+        let d = dist(ps[i], p)
+        if d < near[ps[i].bone] { near[ps[i].bone] = d }
+        // later parts win ties: they were laid over the earlier ones
+        if d <= least + 0.002 {
+            least = std.f32.min(least, d)
+            best = i
+        }
+    }
+    let who = ps[best]
+    let ids: [u64; 4] = [who.bone, 0, 0, 0]
+    let w: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    if !who.rigid {
+        w[0] = 0.0
+        for b in 0..bones {
+            let k = std.f32.exp(-(near[b] - least) * 34.0)
+            let v = b
+            for s in 0..4u64 {
+                if k > w[s] {
+                    let tk = w[s]
+                    let tv = ids[s]
+                    w[s] = k
+                    ids[s] = v
+                    k = tk
+                    v = tv
+                }
+            }
+        }
+    }
+    let sum = w[0] + w[1] + w[2] + w[3]
+    let q: [f32; 3] = [std.f32.floor(w[0] / sum * 255.0 + 0.5), std.f32.floor(w[1] / sum * 255.0 + 0.5), std.f32.floor(w[2] / sum * 255.0 + 0.5)]
+    let a: [f32; 16] = [
+        p.x, p.y, p.z, who.mat, n.x, n.y, n.z, ao, who.c.r, who.c.g, who.c.b, 0.0
+        (ids[0] + ids[1] * 32 + ids[2] * 1024 + ids[3] * 32768).to_f32(), q[0] + q[1] * 256.0 + q[2] * 65536.0, 0.0, 0.0
+    ]
+    for f in a { out.push(f) }
+}

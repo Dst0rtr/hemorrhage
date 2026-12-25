@@ -1,0 +1,71 @@
+/// Builds the game and starts it: `blood run tools/start.blood`. Anything after `--` goes to the game.
+/// This runs before SDL3 is in place, so it stands alone: it uses nothing from the game or the other tools.
+namespace hem.start
+
+struct Stop { why: str }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { start()? } catch {
+        Stop { why } => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("trouble with $path")
+            1
+        }
+    }
+}
+
+priv fn start() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    if !std.sys.Fs.exists("src/platform/sdl.blood")? { fail Stop { why: "run this from the project's own folder" } }
+    std.sys.Fs.make_dir_all("build")?
+    std.sys.Fs.make_dir_all("native/lib")?
+    find_sdl()?
+    let windows = std.os.target() is .Windows
+    let built = hand_over(compiler(), ["build", "--release", "-o", if windows { "build/hemorrhage.exe" } else { "build/hemorrhage" }])?
+    if built != 0 { return built }
+    hand_over(if windows { ".\\build\\hemorrhage.exe" } else { "./build/hemorrhage" }, std.os.args())?
+}
+
+/// Blood only links libraries inside the package, and wants a real file rather than a link, so SDL3 is copied in.
+priv fn find_sdl() needs { std.sys.Process, std.sys.Fs } fails { Stop, std.sys.IoError } {
+    if std.os.target() is .Windows {
+        if std.sys.Fs.exists("native/lib/SDL3.lib")? && std.sys.Fs.exists("build/SDL3.dll")? { return }
+        fail Stop { why: "Get SDL3-devel-*-VC.zip from https://github.com/libsdl-org/SDL/releases, then copy lib\\x64\\SDL3.lib to native\\lib and lib\\x64\\SDL3.dll to build." }
+    }
+    let name = if std.os.target() is .MacOs { "libSDL3.dylib" } else { "libSDL3.so" }
+    if std.sys.Fs.exists("native/lib/$name")? { return }
+    for p in [ask("pkg-config", ["--variable=libdir", "sdl3"]), "${ask("brew", ["--prefix", "sdl3"])}/lib"] {
+        if p.starts_with("/") && std.sys.Fs.exists("$p/$name")? {
+            let _ = std.sys.Fs.copy_file_with("$p/$name", "native/lib/$name", std.sys.CopyOptions {})?
+            return
+        }
+    }
+    fail Stop { why: "SDL3 is needed: brew install sdl3, or your system's SDL3 development package" }
+}
+
+/// The compiler: the one on the path, or where its installer puts it.
+priv fn compiler() -> str needs { std.sys.Process, std.sys.Env } {
+    if ask("blood", ["--version"]).starts_with("blood") { return "blood" }
+    "${std.sys.Env.var("HOME") ?? ""}/.blood/bin/blood"
+}
+
+/// What a program answers, or nothing if it isn't there.
+priv fn ask(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    try { std.text.trim(std.sys.Process.run(c)?.stdout) } catch { _ => "" }
+}
+
+/// Runs a program that talks to the terminal itself, and returns its exit status.
+priv fn hand_over(program: str, args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    match std.sys.Process.run_status(c)?.status {
+        .Code(code) => code
+        _ => 1
+    }
+}

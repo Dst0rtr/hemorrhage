@@ -1,0 +1,439 @@
+/// Procedural character animation. A `Key` is a pose described the way an animator thinks of one:
+/// where the hips are, how the chest twists, where each hand is on its arc, where the weapon points
+/// and where the feet stand. `solve` turns a key into bones with two-bone IK.
+///
+/// Character space is +Z forward and +Y up. Every sideways channel is positive toward the
+/// character's right, which is -X.
+namespace hem.pose
+
+pub const N: u64 = 46
+pub const PX: u64 = 0
+pub const PY: u64 = 1
+pub const PZ: u64 = 2
+pub const P_YAW: u64 = 3
+pub const P_PITCH: u64 = 4
+pub const P_ROLL: u64 = 5
+pub const C_YAW: u64 = 6
+pub const C_PITCH: u64 = 7
+pub const C_ROLL: u64 = 8
+pub const H_YAW: u64 = 9
+pub const H_PITCH: u64 = 10
+/// Right hand: azimuth, elevation, and reach as a fraction of the arm.
+pub const R_AZ: u64 = 11
+pub const R_EL: u64 = 12
+pub const R_RAD: u64 = 13
+/// Weapon direction in the chest's frame, and roll about its own length.
+pub const W_AZ: u64 = 14
+pub const W_EL: u64 = 15
+pub const W_ROLL: u64 = 16
+pub const L_AZ: u64 = 17
+pub const L_EL: u64 = 18
+pub const L_RAD: u64 = 19
+pub const FRX: u64 = 20
+pub const FRY: u64 = 21
+pub const FRZ: u64 = 22
+pub const FLX: u64 = 23
+pub const FLY: u64 = 24
+pub const FLZ: u64 = 25
+/// 1 puts the left hand on the weapon.
+pub const TWO: u64 = 26
+/// Tips the whole body, for falls.
+pub const TIP: u64 = 27
+pub const FR_YAW: u64 = 28
+pub const FL_YAW: u64 = 29
+pub const O_EL: u64 = 30
+pub const JAW: u64 = 31
+/// Whole-body turns about the hips: like a top, head over heels, and sideways.
+pub const SPIN: u64 = 32
+pub const FLIP: u64 = 33
+pub const CART: u64 = 34
+/// Toes down, on top of what a lifted foot does by itself.
+pub const FR_PIT: u64 = 35
+pub const FL_PIT: u64 = 36
+/// Right fingers let go of the handle: 0 is a fist round it.
+pub const R_OPEN: u64 = 37
+/// Left hand: 0 hangs loose, 1 is a fist.
+pub const L_FIST: u64 = 38
+/// The pistol: 0 at the hip, 1 in the hand.
+pub const DRAWN: u64 = 39
+/// The flat of the weapon, in the chest's frame, once `steady` has seen to it. All zero: work it out afresh.
+pub const FLAT: u64 = 40
+/// 1 points the pistol, and the arm behind it, at a mark straight ahead: so high and so far off. `O_EL` then
+/// only throws the barrel up from there.
+pub const AIM: u64 = 43
+pub const MARK_Y: u64 = 44
+pub const MARK_Z: u64 = 45
+
+@derive(Copy)
+pub struct Key { pub v: [f32; 46] }
+pub fn blank() -> Key { Key { v: [0.0; 46] } }
+
+@derive(Copy)
+pub struct Anim {
+    pub from: Key
+    pub cur: Key
+    pub t: f32 = 1.0
+    pub tag: u64 = 0
+    /// For `glide`: the pose before the feet are seen to, how fast it is changing, and what is left of the last move.
+    raw: Key
+    rate: Key
+    off: Key
+    vel: Key
+}
+
+@derive(Copy)
+pub struct Bone { pub o: math.Vec3, pub x: math.Vec3, pub y: math.Vec3, pub z: math.Vec3, pub len: f32 }
+
+pub const BONES: u64 = 18
+pub const PELVIS: u64 = 0
+pub const SPINE: u64 = 1
+pub const CHEST: u64 = 2
+pub const HEAD: u64 = 3
+pub const UARM_R: u64 = 4
+pub const FARM_R: u64 = 5
+pub const HAND_R: u64 = 6
+pub const UARM_L: u64 = 7
+pub const FARM_L: u64 = 8
+pub const HAND_L: u64 = 9
+pub const THIGH_R: u64 = 10
+pub const SHIN_R: u64 = 11
+pub const FOOT_R: u64 = 12
+pub const THIGH_L: u64 = 13
+pub const SHIN_L: u64 = 14
+pub const FOOT_L: u64 = 15
+pub const WEAPON: u64 = 16
+pub const OFFHAND: u64 = 17
+
+/// Body proportions in metres.
+@derive(Copy)
+pub struct Build {
+    pub hip: f32 = 0.96
+    pub torso: f32 = 0.50
+    pub shoulder: f32 = 0.20
+    pub uarm: f32 = 0.30
+    pub farm: f32 = 0.28
+    pub thigh: f32 = 0.47
+    pub shin: f32 = 0.47
+    pub hipw: f32 = 0.11
+    /// From wrist to the middle of the fist. 0 for those whose hands are only stumps.
+    pub palm: f32 = 0.0
+}
+/// The three leads: long in the leg, narrow across, with real hands.
+pub fn lead() -> Build { Build { hip: 1.03, torso: 0.47, shoulder: 0.165, uarm: 0.285, farm: 0.265, thigh: 0.505, shin: 0.505, hipw: 0.088, palm: 0.080 } }
+
+pub fn Key.lerp(a: Key, b: Key, t: f32) -> Key {
+    let o = a
+    for i in 0..N { o.v[i] = a.v[i] + (b.v[i] - a.v[i]) * t }
+    o
+}
+
+/// `base` with some channels replaced.
+pub fn with(base: Key, set: [(u64, f32)]) -> Key {
+    let o = base
+    for p in set { o.v[p.0] = p.1 }
+    o
+}
+
+pub fn smooth(t: f32) -> f32 {
+    let x = std.f32.max(0.0, std.f32.min(1.0, t))
+    x * x * (3.0 - 2.0 * x)
+}
+pub fn ease_out(t: f32) -> f32 {
+    let x = 1.0 - std.f32.max(0.0, std.f32.min(1.0, t))
+    1.0 - x * x * x
+}
+pub fn ease_in(t: f32) -> f32 {
+    let x = std.f32.max(0.0, std.f32.min(1.0, t))
+    x * x
+}
+
+pub fn Anim.new() -> Anim { Anim { from: rest(), cur: rest(), raw: rest(), rate: blank(), off: blank(), vel: blank() } }
+
+/// Moves toward `goal`, crossfading from whatever was showing when `tag` last changed.
+pub fn Anim.drive(mut a: Anim, goal: Key, tag: u64, blend: f32, dt: f32) {
+    if tag != a.tag {
+        a.from = a.cur
+        a.tag = tag
+        a.t = 0.0
+    }
+    a.t += dt
+    a.cur = if a.t >= blend { goal } else { a.from.lerp(goal, smooth(a.t / blend)) }
+}
+
+/// The hunter at ease.
+pub fn rest() -> Key {
+    with(blank(), [
+        (PY, -0.05), (P_YAW, 0.18), (P_PITCH, 0.06), (C_PITCH, 0.08), (C_YAW, 0.05), (H_PITCH, -0.10), (H_YAW, -0.20)
+        (R_AZ, 0.42), (R_EL, -1.02), (R_RAD, 0.90), (W_AZ, 0.25), (W_EL, -0.55)
+        (L_AZ, 0.38), (L_EL, -1.05), (L_RAD, 0.88), (O_EL, -0.9)
+        (FRX, 0.17), (FRZ, -0.16), (FLX, -0.14), (FLZ, 0.14), (FR_YAW, 0.45), (FL_YAW, -0.12)
+    ])
+}
+
+/// The villager's stoop.
+pub fn stoop() -> Key {
+    with(rest(), [
+        (PY, -0.11), (P_PITCH, 0.20), (C_PITCH, 0.38), (C_YAW, -0.10), (H_PITCH, -0.42), (H_YAW, 0.0)
+        (R_AZ, 0.50), (R_EL, -0.72), (R_RAD, 0.78), (W_AZ, 0.10), (W_EL, 0.55)
+        (L_AZ, 0.45), (L_EL, -0.80), (L_RAD, 0.70), (FRX, 0.20), (FLX, -0.19)
+    ])
+}
+
+/// Adds walking or running legs, bob and arm swing. `vr`/`vf` are speed to the right and forward.
+pub fn Key.locomote(k: Key, gait: f32, vr: f32, vf: f32, arms: f32) -> Key {
+    let sp = std.f32.sqrt(vr * vr + vf * vf)
+    if sp < 0.05 { return k }
+    let o = k
+    let w = std.f32.min(1.0, sp / 1.2)
+    let run = std.f32.max(0.0, std.f32.min(1.0, (sp - 2.6) / 2.6))
+    let amp = stride(sp) * 0.5
+    let dr = vr / sp
+    let df = vf / sp
+    let feet: [f32; 2] = [gait, gait + 0.5]
+    for i in 0..2u64 {
+        let ph = std.f32.rem_euclid(feet[i], 1.0)
+        let along: f32 = 0.0
+        let lift: f32 = 0.0
+        if ph < 0.5 {
+            along = 1.0 - ph * 4.0
+        } else {
+            let u = (ph - 0.5) * 2.0
+            along = -1.0 + 2.0 * smooth(u)
+            lift = std.f32.sin(u * std.f32.PI) * (0.10 + 0.16 * run)
+        }
+        let b = if i == 0 { FRX } else { FLX }
+        let side: f32 = if i == 0 { 0.10 } else { -0.10 }
+        o.v[b] = lerp(k.v[b], side + along * amp * dr, w)
+        o.v[b + 1] = lift * w
+        o.v[b + 2] = lerp(k.v[b + 2], along * amp * df, w)
+    }
+    let sw = std.f32.sin(gait * 2.0 * std.f32.PI)
+    let bob = std.f32.cos(gait * 4.0 * std.f32.PI)
+    o.v[PY] -= (0.02 + 0.05 * run) * w - bob * (0.012 + 0.030 * run) * w
+    o.v[P_PITCH] += (0.05 + 0.24 * run) * df * w
+    o.v[P_ROLL] += 0.10 * dr * w
+    o.v[P_YAW] = lerp(o.v[P_YAW], 0.16 * sw * df, w)
+    o.v[FR_YAW] = lerp(o.v[FR_YAW], 0.05, w)
+    o.v[FL_YAW] = lerp(o.v[FL_YAW], -0.05, w)
+    o.v[C_YAW] -= 0.22 * sw * w * arms * df
+    o.v[H_YAW] = lerp(o.v[H_YAW], 0.0, w)
+    o.v[H_PITCH] -= 0.18 * run * w
+    o.v[R_EL] += (0.24 + 0.25 * run) * w * arms * (0.5 - 0.5 * sw)
+    o.v[R_AZ] += 0.35 * run * w * arms
+    o.v[L_EL] += (0.24 + 0.45 * run) * w * arms * (0.5 + 0.5 * sw)
+    o
+}
+
+/// Ground covered by one full step cycle, halved.
+pub fn stride(sp: f32) -> f32 { std.f32.min(1.35, 0.34 + 0.19 * sp) }
+pub fn gait_rate(sp: f32) -> f32 { sp / (2.0 * stride(sp)) }
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+// ---- solving ----
+priv fn dir_in(c: math.Mat3, az: f32, el: f32) -> math.Vec3 {
+    let ce = std.f32.cos(el)
+    c.mul_vec3(math.Vec3.new(-std.f32.sin(az) * ce, std.f32.sin(el), std.f32.cos(az) * ce))
+}
+
+/// Turn right by `yaw`, lean forward by `pitch`, tip right by `roll`.
+priv fn turn(yaw: f32, pitch: f32, roll: f32) -> math.Mat3 {
+    math.Mat3.from_rotation_y(-yaw).mul(math.Mat3.from_rotation_x(pitch)).mul(math.Mat3.from_rotation_z(roll))
+}
+
+priv fn from_mat(o: math.Vec3, m: math.Mat3, len: f32) -> Bone { Bone { o, x: m.x_axis, y: m.y_axis, z: m.z_axis, len } }
+
+/// A bone from `a` to `b` whose Z axis leans toward `hint`.
+priv fn along(a: math.Vec3, b: math.Vec3, hint: math.Vec3) -> Bone {
+    let d = b.sub(a)
+    let len = d.length()
+    let y = d.normalize_or_zero()
+    let x = y.cross(hint).normalize_or_zero()
+    if x.length_sq() < 0.5 {
+        let x2 = y.cross(math.Vec3.new(0.31, 0.17, 0.93)).normalize_or_zero()
+        return Bone { o: a, x: x2, y, z: x2.cross(y), len }
+    }
+    Bone { o: a, x, y, z: x.cross(y), len }
+}
+
+/// Turns the weapon's flat toward where the pose wants it, but no faster than a wrist can. Without this it
+/// would snap over whenever the weapon points straight along the axis of its own swing.
+pub fn Key.steady(k: Key, mut flat: math.Vec3) -> Key {
+    let ce = std.f32.cos(k.v[W_EL])
+    let y = math.Vec3.new(-std.f32.sin(k.v[W_AZ]) * ce, std.f32.sin(k.v[W_EL]), std.f32.cos(k.v[W_AZ]) * ce)
+    let n = math.Vec3.new(std.f32.cos(k.v[W_ROLL]), -std.f32.sin(k.v[W_ROLL]), 0.0)
+    let goal = n.sub(y.scale(n.dot(y)))
+    // how sure the pose is: not at all when the weapon lies along that axis
+    let sure = std.f32.min(1.0, goal.length() * 2.5)
+    let was = flat.sub(y.scale(flat.dot(y)))
+    if was.length() < 0.01 { was = if goal.length() > 0.01 { goal } else { y.cross(math.Vec3.new(0.3, 0.5, 0.8)) } }
+    let a = was.normalize_or_zero()
+    let g = goal.normalize_or_zero()
+    let turn = std.f32.atan2(a.cross(g).dot(y), a.dot(g))
+    let step = std.f32.max(-0.18, std.f32.min(0.18, turn * 0.40)) * sure
+    flat = a.scale(std.f32.cos(step)).add(y.cross(a).scale(std.f32.sin(step)))
+    with(k, [(FLAT, flat.x), (FLAT + 1, flat.y), (FLAT + 2, flat.z)])
+}
+
+/// The middle joint of a two-bone chain, bent toward `pole`. Also returns the reachable end.
+priv fn bend(a: math.Vec3, t: math.Vec3, l1: f32, l2: f32, pole: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let d = t.sub(a)
+    let n = std.f32.max(d.length(), 0.001)
+    let dir = d.scale(1.0 / n)
+    let r = std.f32.min(n, (l1 + l2) * 0.998)
+    let c = (l1 * l1 + r * r - l2 * l2) / (2.0 * l1 * r)
+    let cc = std.f32.max(-1.0, std.f32.min(1.0, c))
+    let p = pole.sub(dir.scale(pole.dot(dir))).normalize_or_zero()
+    let mid = a.add(dir.scale(l1 * cc)).add(p.scale(l1 * std.f32.sqrt(1.0 - cc * cc)))
+    (mid, a.add(dir.scale(r)))
+}
+
+/// The fist that holds a handle lying along `axis` at `at`, on an arm from `shoulder`: its frame has the
+/// handle for `y` and the knuckles for `z`. Returns elbow, wrist and fist.
+priv fn grasp(shoulder: math.Vec3, at: math.Vec3, axis: math.Vec3, b: Build, pole: math.Vec3, che: math.Mat3) -> (math.Vec3, math.Vec3, Bone) {
+    let (e0, g0) = bend(shoulder, at, b.uarm, b.farm + b.palm, pole)
+    let f = g0.sub(e0).normalize_or_zero()
+    // a wrist only bends so far: past that, the handle lies slantwise across the palm
+    let c = axis.dot(f)
+    let up = che.mul_vec3(math.Vec3.new(0.0, 1.0, 0.7))
+    let side = up.sub(f.scale(up.dot(f))).normalize_or_zero()
+    let y = axis.sub(f.scale(c * c.abs() * 0.75)).add(side.scale(0.35 * c * c * (if c < 0.0 { -1.0 } else { 1.0 }))).normalize_or_zero()
+    let z = f.sub(y.scale(f.dot(y))).normalize_or_zero()
+    let (e, w) = bend(shoulder, g0.sub(z.scale(b.palm)), b.uarm, b.farm, pole)
+    (e, w, Bone { o: w.add(z.scale(b.palm)), x: y.cross(z), y, z, len: b.palm })
+}
+
+/// Bones in character space for key `k`.
+pub fn solve(k: Key, b: Build) -> [Bone; 18] {
+    let v = k.v
+    let root = math.Mat3.from_rotation_x(v[TIP])
+    let pel = root.mul(turn(v[P_YAW], v[P_PITCH], v[P_ROLL]))
+    let che = root.mul(turn(v[P_YAW] + v[C_YAW], v[P_PITCH] + v[C_PITCH], v[P_ROLL] + v[C_ROLL]))
+    let spi = root.mul(turn(v[P_YAW] + v[C_YAW] * 0.5, v[P_PITCH] + v[C_PITCH] * 0.5, v[P_ROLL] + v[C_ROLL] * 0.5))
+    let hed = root.mul(turn(v[P_YAW] + v[C_YAW] + v[H_YAW], v[P_PITCH] + v[C_PITCH] + v[H_PITCH], v[P_ROLL]))
+    let hip = root.mul_vec3(math.Vec3.new(-v[PX], b.hip + v[PY], v[PZ]))
+    let s0 = hip.add(pel.y_axis.scale(b.torso * 0.18))
+    let c0 = s0.add(spi.y_axis.scale(b.torso * 0.36))
+    let n0 = c0.add(che.y_axis.scale(b.torso * 0.50))
+    let arm = b.uarm + b.farm
+
+    let shr = c0.add(che.mul_vec3(math.Vec3.new(-b.shoulder, b.torso * 0.36, 0.0)))
+    let shl = c0.add(che.mul_vec3(math.Vec3.new(b.shoulder, b.torso * 0.36, 0.0)))
+    let hr = shr.add(dir_in(che, v[R_AZ], v[R_EL]).scale(arm * v[R_RAD]))
+    let wd = dir_in(che, v[W_AZ], v[W_EL])
+    // a hand trailing behind keeps its elbow by the ribs; out to the side it would be a wing
+    let tuck = if b.palm > 0.0 { 0.50 * smooth((v[R_AZ] - 1.9) / 0.7) } else { 0.0 }
+    let down = che.mul_vec3(math.Vec3.new(-0.55 + tuck, -0.75, -0.45))
+    let (er, hr2) = bend(shr, hr, b.uarm, b.farm, down)
+    // the weapon's cutting edge faces the way the hand would swing it: across and down
+    let edge0 = che.mul_vec3(math.Vec3.new(0.0, -1.0, 0.35))
+    let wp0 = along(hr2, hr2.add(wd), edge0)
+    let cr = std.f32.cos(v[W_ROLL])
+    let sr = std.f32.sin(v[W_ROLL])
+    let fist_r = Bone { o: hr2, x: math.Vec3.X, y: math.Vec3.Y, z: math.Vec3.Z, len: 0.0 }
+    let wpn = Bone { o: hr2, y: wp0.y, x: wp0.x.scale(cr).add(wp0.z.scale(sr)), z: wp0.z.scale(cr).sub(wp0.x.scale(sr)), len: 1.0 }
+
+    if b.palm > 0.0 {
+        // the edge lies in the plane of the swing, so it never rolls over at the top of one
+        let (e, w, h) = grasp(shr, hr, wd, b, down, che)
+        let n = che.x_axis.scale(cr).sub(che.y_axis.scale(sr))
+        if v[FLAT] != 0.0 || v[FLAT + 1] != 0.0 || v[FLAT + 2] != 0.0 { n = che.mul_vec3(math.Vec3.new(v[FLAT], v[FLAT + 1], v[FLAT + 2])) }
+        let x = n.sub(wd.scale(n.dot(wd))).normalize_or_zero()
+        er = e
+        hr2 = w
+        wpn = Bone { o: h.o, x, y: wd, z: x.cross(wd), len: 1.0 }
+        fist_r = h
+    }
+
+    // the body may stand any way it likes: the barrel is worked out from the shoulder to the mark
+    let mark = root.mul_vec3(math.Vec3.new(0.0, v[MARK_Y], std.f32.max(0.8, v[MARK_Z])))
+    let thrown = math.Vec3.Y.scale(std.f32.tan(std.f32.min(1.3, v[O_EL] * v[AIM])))
+    let sight = mark.sub(shl).normalize_or_zero().add(thrown).normalize_or_zero()
+    let free = shl.add(dir_in(che, -v[L_AZ], v[L_EL]).lerp(sight, v[AIM]).scale(arm * v[L_RAD]))
+    let grip = wpn.o.sub(wd.scale(0.24))
+    let hl = free.lerp(grip, v[TWO])
+    // the free elbow stays by the ribs unless the hand is out to the side
+    let wide = 0.55 * v[TWO] + (1.0 - v[TWO]) * (if b.palm > 0.0 { std.f32.max(0.10, std.f32.min(0.55, v[L_AZ])) } else { 0.55 })
+    let pole = che.mul_vec3(math.Vec3.new(wide, -0.75, -0.45))
+    let (el, hl2) = bend(shl, hl, b.uarm, b.farm, pole)
+    let od = dir_in(che, -0.05, v[O_EL]).lerp(sight, v[AIM]).normalize_or_zero()
+    let gun = along(hl2, hl2.add(od), che.mul_vec3(math.Vec3.new(0.0, -1.0, 0.0)))
+    let fist_l = fist_r
+    if b.palm > 0.0 {
+        // empty, the hand hangs in line with the arm, thumb forward; with a pistol it points where that does
+        let f = hl2.sub(el).normalize_or_zero().lerp(od, v[DRAWN])
+        let up = che.mul_vec3(math.Vec3.new(0.0, 1.0, 0.8))
+        let thumb = up.sub(f.scale(up.dot(f))).normalize_or_zero()
+        let (e, w, h) = grasp(shl, hl, thumb.lerp(wd, v[TWO]).normalize_or_zero(), b, pole, che)
+        el = e
+        hl2 = w
+        fist_l = h
+        let butt = h.o.add(h.y.scale(0.052))
+        // the arm runs from the shoulder to the mark, but the barrel starts at the hand, and it is the barrel that counts
+        let true_ = od.lerp(mark.sub(butt).normalize_or_zero().add(thrown).normalize_or_zero(), v[AIM])
+        let held = along(butt, butt.add(true_), h.y.scale(-1.0))
+        // it lives on the left hip, barrel down
+        let hung = along(hip.add(pel.mul_vec3(math.Vec3.new(0.158, 0.035, -0.035))), hip.add(pel.mul_vec3(math.Vec3.new(0.205, -0.90, -0.28))), pel.z_axis.scale(-1.0))
+        let d = v[DRAWN]
+        gun = if d <= 0.0 { hung } else if d >= 1.0 { held } else {
+            let at = hung.o.lerp(held.o, d)
+            along(at, at.add(hung.y.lerp(held.y, d)), hung.z.lerp(held.z, d))
+        }
+    }
+
+    let hpr = hip.add(pel.x_axis.scale(-b.hipw))
+    let hpl = hip.add(pel.x_axis.scale(b.hipw))
+    let ankle: f32 = 0.09
+    let far = root.mul_vec3(math.Vec3.new(-v[FRX], ankle + v[FRY], v[FRZ]))
+    let fal = root.mul_vec3(math.Vec3.new(-v[FLX], ankle + v[FLY], v[FLZ]))
+    let fr = root.mul(turn(v[FR_YAW], 0.0, 0.0))
+    let fl = root.mul(turn(v[FL_YAW], 0.0, 0.0))
+    let (kr, ar) = bend(hpr, far, b.thigh, b.shin, fr.z_axis.add(fr.x_axis.scale(-0.12)))
+    let (kl, al) = bend(hpl, fal, b.thigh, b.shin, fl.z_axis.add(fl.x_axis.scale(0.12)))
+    // toes trail as a foot lifts
+    let dr = fr.z_axis.sub(fr.y_axis.scale(std.f32.min(0.9, v[FRY] * 3.0) + v[FR_PIT]))
+    let dl = fl.z_axis.sub(fl.y_axis.scale(std.f32.min(0.9, v[FLY] * 3.0) + v[FL_PIT]))
+    let k: [Bone; 18] = [
+        from_mat(hip, pel, b.torso * 0.18), from_mat(s0, spi, b.torso * 0.36), from_mat(c0, che, b.torso * 0.50), from_mat(n0, hed, 0.26)
+        along(shr, er, che.z_axis), along(er, hr2, if b.palm > 0.0 { fist_r.y } else { wd }), if b.palm > 0.0 { fist_r } else { along(hr2, hr2.add(hr2.sub(er)), wd) }
+        along(shl, el, che.z_axis), along(el, hl2, if b.palm > 0.0 { fist_l.y } else { od }), if b.palm > 0.0 { fist_l } else { along(hl2, hl2.add(hl2.sub(el)), od) }
+        along(hpr, kr, fr.z_axis), along(kr, ar, fr.z_axis), along(ar, ar.add(dr), fr.y_axis)
+        along(hpl, kl, fl.z_axis), along(kl, al, fl.z_axis), along(al, al.add(dl), fl.y_axis)
+        wpn, gun
+    ]
+    if v[SPIN] == 0.0 && v[FLIP] == 0.0 && v[CART] == 0.0 { return k }
+    let whole = turn(v[SPIN], v[FLIP], v[CART])
+    let mid = math.Vec3.new(0.0, b.hip * 0.98 + v[PY], 0.0)
+    for i in 0..BONES { k[i] = Bone { o: whole.mul_vec3(k[i].o.sub(mid)).add(mid), x: whole.mul_vec3(k[i].x), y: whole.mul_vec3(k[i].y), z: whole.mul_vec3(k[i].z), len: k[i].len } }
+    k
+}
+
+/// A bone moved into the world at `pos`, facing `yaw`.
+pub fn Bone.place(b: Bone, pos: math.Vec3, yaw: f32, scale: f32) -> Bone {
+    let m = math.Mat3.from_rotation_y(yaw)
+    Bone { o: m.mul_vec3(b.o.scale(scale)).add(pos), x: m.mul_vec3(b.x), y: m.mul_vec3(b.y), z: m.mul_vec3(b.z), len: b.len * scale }
+}
+
+/// Runs an attack's three poses through its timing: settle into the wind-up, whip through the
+/// strike, then ease back to `home`.
+pub fn swing(wind: Key, hit: Key, home: Key, from: Key, t: f32, tw: f32, ta: f32, tr: f32) -> Key {
+    let snap = tw - 0.055
+    if t < snap { return from.lerp(wind, ease_out(t / (snap * 0.82))) }
+    if t < tw + ta {
+        let u = (t - snap) / (tw + ta - snap)
+        return wind.lerp(hit, u * u * (3.0 - 2.0 * u))
+    }
+    let u = (t - tw - ta) / tr
+    if u < 0.35 { return hit.lerp(settle(hit), ease_out(u / 0.35)) }
+    settle(hit).lerp(home, smooth((u - 0.35) / 0.65))
+}
+
+/// Follow-through: the weapon keeps travelling and the body sinks.
+priv fn settle(k: Key) -> Key {
+    let o = k
+    o.v[PY] -= 0.03
+    o.v[R_AZ] *= 1.10
+    o.v[W_AZ] *= 1.12
+    o.v[C_YAW] *= 1.08
+    o
+}

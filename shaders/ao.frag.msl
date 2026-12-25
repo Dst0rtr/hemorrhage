@@ -1,0 +1,74 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FrameU
+{
+    float4x4 vp;
+    float4x4 svp;
+    float4x4 inv;
+    float4 cam;
+    float4 sun;
+    float4 misc;
+    float4 moon;
+    float4 lights[32];
+};
+
+struct main0_out
+{
+    float4 o_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 i_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float3 ray(thread const float2& uv, constant FrameU& u)
+{
+    float4 h = u.inv * float4((uv.x * 2.0) - 1.0, 1.0 - (uv.y * 2.0), 1.0, 1.0);
+    return fast::normalize((h.xyz / float3(h.w)) - u.cam.xyz);
+}
+
+static inline __attribute__((always_inline))
+float ign(thread const float2& p)
+{
+    return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant FrameU& u [[buffer(0)]], texture2d<float> dist_map [[texture(0)]], texture2d<float> surf_map [[texture(1)]], sampler dist_mapSmplr [[sampler(0)]], sampler surf_mapSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float2 at = in.i_uv - (float2(0.5) / float2(int2(dist_map.get_width(), dist_map.get_height())));
+    float d = dist_map.sample(dist_mapSmplr, at).x;
+    if (d > 60.0)
+    {
+        out.o_color = float4(1.0);
+        return out;
+    }
+    float2 param = at;
+    float3 p = u.cam.xyz + (ray(param, u) * d);
+    float3 n = fast::normalize(surf_map.sample(surf_mapSmplr, at).xyz);
+    float2 param_1 = gl_FragCoord.xy;
+    float rot = ign(param_1) * 6.283199787139892578125;
+    float occ = 0.0;
+    float2 asp = float2(1.0, float(int2(dist_map.get_width(), dist_map.get_height()).x) / float(int2(dist_map.get_width(), dist_map.get_height()).y));
+    float reach = (0.62000000476837158203125 / d) * 0.62000000476837158203125;
+    for (int i = 0; i < 14; i++)
+    {
+        float r = (float(i) + 0.60000002384185791015625) / 14.0;
+        float a = (float(i) * 2.399960041046142578125) + rot;
+        float2 uv = at + ((((float2(cos(a), sin(a)) * asp) * r) * r) * fast::min(reach, 0.1599999964237213134765625));
+        float2 param_2 = uv;
+        float3 q = (u.cam.xyz + (ray(param_2, u) * dist_map.sample(dist_mapSmplr, uv).x)) - p;
+        float l2 = dot(q, q);
+        occ += (((fast::max((dot(q, n) - 0.02999999932944774627685546875) - (d * 0.00120000005699694156646728515625), 0.0) / (l2 + 0.01200000010430812835693359375)) * smoothstep(0.89999997615814208984375, 0.20000000298023223876953125, sqrt(l2))) * 0.36000001430511474609375);
+    }
+    out.o_color = float4(powr(fast::clamp(1.0 - ((occ / 14.0) * 2.400000095367431640625), 0.0, 1.0), 1.5));
+    return out;
+}
+

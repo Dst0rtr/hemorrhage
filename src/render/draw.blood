@@ -1,0 +1,344 @@
+/// Turns the world into what the renderer draws: skinned bodies, small solid parts, light and flame.
+namespace hem.draw
+
+pub const BOX: u64 = 0
+pub const LIMB: u64 = 1
+pub const BALL: u64 = 2
+pub const SKIRT: u64 = 3
+pub const QUAD: u64 = 4
+
+@derive(Copy)
+pub struct Col { pub r: f32, pub g: f32, pub b: f32 }
+pub fn rgb(r: f32, g: f32, b: f32) -> Col { Col { r, g, b } }
+
+// Instance params are `[emissive, flash, material, rim]`.
+
+/// One skinned body: which mesh, where its bones start, and how it is lit.
+@derive(Copy)
+pub struct Skin { pub mesh: u64, pub bone: u32, pub alpha: f32, pub flash: f32, pub rim: f32 }
+
+pub struct Scene {
+    /// Small solid parts by mesh.
+    pub solid: Vec<Vec<f32>>
+    /// Additive quads.
+    pub glow: Vec<f32>
+    pub skins: Vec<Skin>
+    /// Three rows a bone, taking a body from its sculpted stance to the world.
+    pub bones: Vec<f32>
+    /// Loose triangles for coat and scarf.
+    pub cloth: Vec<f32>
+    pub cam_r: math.Vec3
+    pub cam_u: math.Vec3
+    pub cam_f: math.Vec3
+    /// Below 1, what is drawn next is a see-through screen of dots.
+    pub fade: f32 = 1.0
+    binds: Vec<[hem.pose.Bone; 19]>
+    lead: [hem.pose.Bone; 24]
+}
+
+pub fn Scene.new() -> Scene { Scene { solid: [[], [], [], []], glow: [], skins: [], bones: [], cloth: [], binds: [hem.people.bind(0), hem.people.bind(1)], lead: hem.heroes.bind(), cam_r: math.Vec3.ZERO, cam_u: math.Vec3.ZERO, cam_f: math.Vec3.ZERO } }
+pub fn Scene.clear(mut s: Scene) {
+    for i in 0..s.solid.len() { s.solid[i].clear() }
+    s.glow.clear()
+    s.skins.clear()
+    s.bones.clear()
+    s.cloth.clear()
+}
+
+priv fn put(mut v: Vec<f32>, a1: f32, o: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3, c: Col, p: [f32; 4]) {
+    let a: [f32; 20] = [x.x, y.x, z.x, o.x, x.y, y.y, z.y, o.y, x.z, y.z, z.z, o.z, c.r, c.g, c.b, a1, p[0], p[1], p[2], p[3]]
+    for f in a { v.push(f) }
+}
+pub fn Scene.solid_at(mut s: Scene, mesh: u64, o: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3, c: Col, p: [f32; 4]) { put(mut s.solid[mesh], s.fade, o, x, y, z, c, p) }
+
+/// A box `size` across, centred at `at` in the bone's frame.
+pub fn Scene.bone_box(mut s: Scene, b: hem.pose.Bone, at: math.Vec3, size: math.Vec3, c: Col, p: [f32; 4]) {
+    let o = b.o.add(b.x.scale(at.x)).add(b.y.scale(at.y)).add(b.z.scale(at.z))
+    s.solid_at(BOX, o, b.x.scale(size.x), b.y.scale(size.y), b.z.scale(size.z), c, p)
+}
+/// A rounded limb along the bone, `rx` by `rz` thick, from `y0` to `y1`.
+pub fn Scene.limb(mut s: Scene, b: hem.pose.Bone, y0: f32, y1: f32, rx: f32, rz: f32, c: Col, p: [f32; 4]) {
+    s.solid_at(LIMB, b.o.add(b.y.scale(y0)), b.x.scale(rx), b.y.scale(y1 - y0), b.z.scale(rz), c, p)
+}
+pub fn Scene.ball(mut s: Scene, o: math.Vec3, r: f32, c: Col, p: [f32; 4]) {
+    s.solid_at(BALL, o, math.Vec3.new(r, 0.0, 0.0), math.Vec3.new(0.0, r, 0.0), math.Vec3.new(0.0, 0.0, r), c, p)
+}
+/// Impact rays facing the eye; `seed` shuffles them.
+pub fn Scene.burst(mut s: Scene, at: math.Vec3, size: f32, seed: f32, c: Col, power: f32) {
+    put(mut s.glow, 1.0, at.sub(s.cam_f.scale(0.35)), s.cam_r.scale(size), s.cam_u.scale(size), s.cam_f, c, [power, 0.0, 1.0 + seed, 0.0])
+}
+
+/// A drawn muzzle flash as seen down the barrel. Unlike the glows it covers what is behind it, so it shows on pale walls.
+pub fn Scene.blaze(mut s: Scene, at: math.Vec3, size: f32, seed: f32) {
+    put(mut s.glow, 1.0, at, s.cam_r.scale(size), s.cam_u.scale(size), s.cam_f, rgb(1.0, 1.0, 1.0), [1.0, 0.0, seed, 1.0])
+}
+/// Drawn fire along `a` to `b`, `half` as wide, turned to the camera: a flame, or the plain line of a bullet.
+pub fn Scene.fire(mut s: Scene, a: math.Vec3, b: math.Vec3, half: f32, flame: bool, seed: f32) {
+    let n = b.sub(a).cross(s.cam_f).normalize_or_zero().scale(half)
+    s.ribbon(a.sub(n), a.add(n), b.sub(n), b.add(n), rgb(1.0, 1.0, 1.0), 1.0, seed, 0.0)
+    let i = s.glow.len() - 3
+    s.glow[i] = if flame { 3.0 } else { 2.0 }
+}
+
+/// A soft disc of light facing the camera.
+pub fn Scene.flare(mut s: Scene, o: math.Vec3, w: f32, h: f32, turn: f32, c: Col, power: f32) {
+    let k = std.f32.cos(turn)
+    let n = std.f32.sin(turn)
+    let x = s.cam_r.scale(k).add(s.cam_u.scale(n)).scale(w)
+    let y = s.cam_u.scale(k).sub(s.cam_r.scale(n)).scale(h)
+    put(mut s.glow, 1.0, o, x, y, s.cam_f, c, [power, 0.0, 0.0, 0.0])
+}
+/// One slice of a weapon's arc, from edge `a` to edge `b`, brightest at the tip.
+pub fn Scene.ribbon(mut s: Scene, a0: math.Vec3, a1: math.Vec3, b0: math.Vec3, b1: math.Vec3, c: Col, power: f32, fa: f32, fb: f32) {
+    // corners go in the matrix rows; `glow.vert` knows to read them that way
+    let a: [f32; 20] = [a0.x, a0.y, a0.z, b1.x, a1.x, a1.y, a1.z, b1.y, b0.x, b0.y, b0.z, b1.z, c.r, c.g, c.b, 1.0, power, 1.0, fa, fb]
+    for f in a { s.glow.push(f) }
+}
+
+// ---- meshes ----
+priv fn vert(mut v: Vec<f32>, p: math.Vec3, n: math.Vec3) {
+    for f in [p.x, p.y, p.z, 1.0, n.x, n.y, n.z, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 255.0, 0.0, 0.0] { v.push(f) }
+}
+
+/// A shape turned about Y from (radius, height) rings, bottom to top.
+priv fn lathe(mut v: Vec<f32>, rings: [(f32, f32)], sides: u64) {
+    for r in 0..(rings.len() - 1) {
+        let (r0, y0) = rings[r]
+        let (r1, y1) = rings[r + 1]
+        let ny = r0 - r1
+        let nr = y1 - y0
+        for i in 0..sides {
+            let a = i.to_f32() / sides.to_f32() * 2.0 * std.f32.PI
+            let b = (i + 1).to_f32() / sides.to_f32() * 2.0 * std.f32.PI
+            let ca = std.f32.cos(a)
+            let sa = std.f32.sin(a)
+            let cb = std.f32.cos(b)
+            let sb = std.f32.sin(b)
+            let p00 = math.Vec3.new(r0 * ca, y0, r0 * sa)
+            let p01 = math.Vec3.new(r0 * cb, y0, r0 * sb)
+            let p10 = math.Vec3.new(r1 * ca, y1, r1 * sa)
+            let p11 = math.Vec3.new(r1 * cb, y1, r1 * sb)
+            let na = math.Vec3.new(ca * nr, ny, sa * nr).normalize_or_zero()
+            let nb = math.Vec3.new(cb * nr, ny, sb * nr).normalize_or_zero()
+            vert(mut v, p00, na)
+            vert(mut v, p10, na)
+            vert(mut v, p01, nb)
+            vert(mut v, p01, nb)
+            vert(mut v, p10, na)
+            vert(mut v, p11, nb)
+        }
+    }
+}
+
+/// Every mesh in one vertex buffer, with (first vertex, count) for each.
+pub fn meshes() -> (Vec<f32>, Vec<(u32, u32)>) {
+    let v: Vec<f32> = []
+    let at: Vec<(u32, u32)> = []
+    let start: u64 = 0
+    for m in 0..5u64 {
+        if m == BOX {
+            for f in 0..6u64 {
+                let s: f32 = if f % 2 == 0 { 0.5 } else { -0.5 }
+                let n = [math.Vec3.new(s * 2.0, 0.0, 0.0), math.Vec3.new(0.0, s * 2.0, 0.0), math.Vec3.new(0.0, 0.0, s * 2.0)][f / 2]
+                let a = [math.Vec3.new(0.0, 0.5, 0.0), math.Vec3.new(0.0, 0.0, 0.5), math.Vec3.new(0.5, 0.0, 0.0)][f / 2]
+                let b = n.cross(a)
+                let c = n.scale(0.5)
+                for q in [(1.0f32, 1.0f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] { vert(mut v, c.add(a.scale(q.0)).add(b.scale(q.1)), n) }
+            }
+        } else if m == LIMB {
+            lathe(mut v, [(0.0, -0.06), (0.62, -0.04), (0.95, 0.06), (1.0, 0.22), (0.90, 0.75), (0.80, 0.95), (0.5, 1.04), (0.0, 1.06)], 12)
+        } else if m == BALL {
+            let rings: Vec<(f32, f32)> = []
+            for i in 0..11u64 {
+                let a = (i.to_f32() / 10.0 - 0.5) * std.f32.PI
+                rings.push((std.f32.cos(a), std.f32.sin(a)))
+            }
+            lathe(mut v, rings, 16)
+        } else if m == SKIRT {
+            lathe(mut v, [(0.0, 0.02), (1.0, 0.0), (0.82, 0.35), (0.66, 0.7), (0.60, 1.0), (0.0, 1.02)], 14)
+        } else {
+            let n = math.Vec3.new(0.0, 0.0, 1.0)
+            for q in [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] { vert(mut v, math.Vec3.new(q.0, q.1, 0.0), n) }
+        }
+        let end = v.len() / 16
+        at.push((start.to_u32(), (end - start).to_u32()))
+        start = end
+    }
+    (v, at)
+}
+
+// ---- figures ----
+/// Everything needed to draw one body, taken after each tick so frames can blend between two.
+@derive(Copy)
+pub struct Body {
+    pub key: hem.pose.Key
+    pub pos: math.Vec3
+    pub yaw: f32
+    pub fold: f32 = 0.0
+    pub flash: f32 = 0.0
+    pub kind: u32 = 0
+    /// Which lead: 0 is the first hunter, then the three candidates.
+    pub hero: u32 = 0
+    /// Which weapon a lead carries, and how far its wheels have gone round.
+    pub arm: u32 = 1
+    pub turn: f32 = 0.0
+    /// Which of the townsfolk.
+    pub look: u32 = 0
+    pub sink: f32 = 0.0
+    pub hot: f32 = 0.0
+    /// 0..1: how red the eyes burn.
+    pub rage: f32 = 0.0
+}
+
+pub fn Body.mix(a: Body, b: Body, t: f32) -> Body {
+    let o = b
+    // a jump this long is a respawn, not a stride
+    if a.pos.sub(b.pos).length() > 1.0 { return b }
+    o.key = a.key.near(b.key).lerp(b.key, t)
+    o.pos = a.pos.lerp(b.pos, t)
+    o.yaw = a.yaw + hem.sim.wrap(b.yaw - a.yaw) * t
+    o.fold = a.fold + (b.fold - a.fold) * t
+    o.turn = a.turn + (b.turn - a.turn) * t
+    o
+}
+
+pub fn build_of(kind: u32) -> hem.pose.Build {
+    if kind == 0 { return hem.pose.Build {} }
+    // the new leads are longer in the leg and narrower across
+    if kind == 2 { return hem.pose.lead() }
+    hem.pose.Build { hip: 0.90, torso: 0.52, shoulder: 0.215, uarm: 0.32, farm: 0.31, thigh: 0.45, shin: 0.44 }
+}
+
+pub fn Body.bones(b: Body) -> [hem.pose.Bone; 18] {
+    let k = hem.pose.solve(b.key, build_of(if b.hero > 0 { 2 } else { b.kind }))
+    let at = b.pos.sub(math.Vec3.new(0.0, b.sink, 0.0))
+    for i in 0..hem.pose.BONES { k[i] = k[i].place(at, b.yaw, 1.0) }
+    k
+}
+
+/// The blade's base and tip for the saw-cleaver at this fold.
+pub fn blade(w: hem.pose.Bone, fold: f32) -> (math.Vec3, math.Vec3) {
+    let a = (1.0 - fold) * 2.72
+    let d = w.y.scale(std.f32.cos(a)).add(w.z.scale(std.f32.sin(a)))
+    let hinge = w.o.add(w.y.scale(0.46))
+    (hinge, hinge.add(d.scale(0.86)))
+}
+/// The two ends of whatever part of the weapon draws the arc.
+pub fn edge(b: Body) -> (math.Vec3, math.Vec3) {
+    let w = b.bones()[hem.pose.WEAPON]
+    if b.hero > 0 { return hem.arms.edge(w, b.arm, b.fold) }
+    if b.kind != 0 { return (w.o.add(w.y.scale(0.30)), w.o.add(w.y.scale(0.86))) }
+    let (h, t) = blade(w, b.fold)
+    if b.fold > 0.5 { (h.lerp(t, 0.15), t) } else { (w.o.add(w.y.scale(0.05)).add(w.z.scale(0.12)), h.add(w.y.scale(0.16)).add(w.z.scale(0.12))) }
+}
+
+/// Adds one bone, as what takes a point from its sculpted place `r` to where it is now.
+priv fn Scene.bone(mut s: Scene, c: hem.pose.Bone, r: hem.pose.Bone) {
+    // turn = c.x*r.x + c.y*r.y + c.z*r.z, row by row
+    let rx = r.x.scale(c.x.x).add(r.y.scale(c.y.x)).add(r.z.scale(c.z.x))
+    let ry = r.x.scale(c.x.y).add(r.y.scale(c.y.y)).add(r.z.scale(c.z.y))
+    let rz = r.x.scale(c.x.z).add(r.y.scale(c.y.z)).add(r.z.scale(c.z.z))
+    let a: [f32; 12] = [rx.x, rx.y, rx.z, c.o.x - rx.dot(r.o), ry.x, ry.y, ry.z, c.o.y - ry.dot(r.o), rz.x, rz.y, rz.z, c.o.z - rz.dot(r.o)]
+    for f in a { s.bones.push(f) }
+}
+/// Adds a body's bones and queues its mesh, and for a lead, their weapon.
+priv fn Scene.skin(mut s: Scene, b: Body, mesh: u64, rim: f32, flash: f32) {
+    let k = b.bones()
+    s.skins.push(Skin { mesh, bone: (s.bones.len() / 4).to_u32(), alpha: s.fade, flash, rim })
+    if b.hero == 0 {
+        let cur = hem.people.rig(k, b.fold)
+        for i in 0..hem.people.RIG { s.bone(cur[i], s.binds[std.num.min(b.kind, 1).to_u64()][i]) }
+        return
+    }
+    let cur = hem.heroes.rig(k, b.key)
+    for i in 0..hem.heroes.RIG { s.bone(cur[i], s.lead[i]) }
+    s.skins.push(Skin { mesh: ARMS - 1 + b.arm.to_u64(), bone: (s.bones.len() / 4).to_u32(), alpha: s.fade, flash, rim })
+    let zero = hem.pose.Bone { o: math.Vec3.ZERO, x: math.Vec3.X, y: math.Vec3.Y, z: math.Vec3.Z, len: 1.0 }
+    for p in hem.arms.parts(k[hem.pose.WEAPON], b.arm, b.fold, b.turn) { s.bone(p, zero) }
+}
+/// Where the four weapons start among the sculptures.
+const ARMS: u64 = 9
+
+pub fn Scene.hunter(mut s: Scene, b: Body) {
+    s.skin(b, hero_mesh(b.hero), 1.0, b.flash * 0.04)
+    if b.hot > 0.02 {
+        // a wound-up blow gathers light along the blade
+        let (h, t) = edge(b)
+        for i in 0..4u64 { s.flare(h.lerp(t, 0.2 + 0.25 * i.to_f32()), 0.35, 0.35, 0.0, rgb(1.0, 0.22, 0.12), 0.7 * b.hot) }
+    }
+}
+
+priv fn hero_mesh(hero: u32) -> u64 { if hero == 0 { 0 } else { 5 + hero.to_u64() } }
+
+/// A see-through print of where the lead was a moment ago.
+pub fn Scene.ghost(mut s: Scene, b: Body, k: f32) {
+    let was = s.fade
+    s.fade = 0.85 * k
+    s.skin(b, hero_mesh(b.hero), -1.0, 0.85)
+    s.fade = was
+}
+
+pub fn Scene.villager(mut s: Scene, b: Body) {
+    s.skin(b, 1 + b.look.to_u64() % 3, 0.85, b.flash * 0.10)
+    if b.hot > 0.0 {
+        let w = b.bones()[hem.pose.WEAPON]
+        s.flare(w.o.add(w.y.scale(0.74)).add(w.z.scale(0.14)), 0.7, 0.7, 0.0, rgb(1.0, 0.20, 0.10), 0.9 * b.hot)
+    }
+    if b.sink > 0.0 || b.hot < 0.0 { return }
+    let hed = b.bones()[hem.pose.HEAD]
+    for x in [-0.036f32, 0.036] {
+        let at = hed.o.add(hed.x.scale(x)).add(hed.y.scale(0.156)).add(hed.z.scale(0.088))
+        s.ball(at, 0.0105 + 0.004 * b.rage, rgb(1.0, 0.55 - 0.48 * b.rage, 0.14 - 0.09 * b.rage), [9.0, 0.0, 21.0, 0.0])
+        // the glow is seen only from in front
+        let face = std.f32.max(0.0, -hed.z.dot(s.cam_f) * 1.4 + 0.15)
+        let size = 0.11 + 0.11 * b.rage
+        s.flare(at.add(hed.z.scale(0.03)), size, size, 0.0, rgb(1.0, 0.42 - 0.36 * b.rage, 0.08 - 0.03 * b.rage), std.f32.min(1.0, face) * (0.8 + 0.5 * b.rage))
+    }
+}
+
+/// Embers and ash adrift in the air near the eye. They live in a box that wraps around it.
+pub fn Scene.motes(mut s: Scene, time: f32, eye: math.Vec3) {
+    for i in 0..110u64 {
+        let r = [hem.mesh.hash(i, 1), hem.mesh.hash(i, 2), hem.mesh.hash(i, 3), hem.mesh.hash(i, 4)]
+        let drift = math.Vec3.new(time * (0.30 + 0.25 * r[3]) + std.f32.sin(time * 0.9 + r[0] * 9.0) * 0.35, time * (0.10 + 0.22 * r[1]), -time * (0.20 + 0.2 * r[2]) + std.f32.cos(time * 0.7 + r[1] * 9.0) * 0.3)
+        let p = math.Vec3.new(r[0] * 16.0, r[1] * 6.0, r[2] * 16.0).add(drift).sub(eye)
+        let q = math.Vec3.new(std.f32.rem_euclid(p.x, 16.0) - 8.0, std.f32.rem_euclid(p.y, 6.0) - 2.4, std.f32.rem_euclid(p.z, 16.0) - 8.0)
+        let n = q.length()
+        // fade in and out at the walls of the box, and well before the lens
+        let k = std.f32.min(1.0, (8.0 - std.f32.max(q.x.abs(), q.z.abs())) * 0.6) * std.f32.min(1.0, std.f32.max(0.0, n - 1.2)) * (0.55 + 0.45 * std.f32.sin(time * (3.0 + 5.0 * r[3]) + r[2] * 20.0))
+        if k <= 0.0 { continue }
+        let size = 0.018 + 0.022 * r[3]
+        if i % 3 == 0 { s.flare(eye.add(q), size, size, 0.0, rgb(0.30, 0.36, 0.5), 0.9 * k) } else { s.flare(eye.add(q), size, size, 0.0, rgb(1.0, 0.24, 0.07), 2.6 * k) }
+    }
+}
+
+/// Lamp flames and fires; the city itself is one still mesh.
+pub fn Scene.level(mut s: Scene, l: hem.sim.Level, time: f32, eye: math.Vec3) {
+    for i in 0..l.lamps.len() {
+        let m = l.lamps[i]
+        // a lamp right by the eye would fill the screen
+        let near = std.f32.max(0.0, std.f32.min(1.0, (m.pos.sub(eye).length() - 1.0) / 2.0))
+        if near <= 0.0 { continue }
+        let f = flicker(time, i)
+        let top = std.f32.max(m.r, std.f32.max(m.g, m.b))
+        let c = rgb(m.r / top, m.g / top, m.b / top)
+        if m.pos.y > 3.5 && m.pos.y < 4.0 {
+            // tongues of fire in a brazier
+            for k in 0..9u64 {
+                let ph = std.f32.rem_euclid(time * (1.1 + 0.13 * (k % 4).to_f32()) + k.to_f32() * 0.37, 1.0)
+                let sway = std.f32.sin(time * 5.0 + k.to_f32() * 2.1) * 0.10 * ph
+                let at = m.pos.add(math.Vec3.new(std.f32.sin(k.to_f32() * 2.4) * 0.22 * (1.0 - ph) + sway, -0.22 + ph * 0.95, std.f32.cos(k.to_f32() * 2.4) * 0.22 * (1.0 - ph)))
+                let w = 0.42 * (1.0 - ph) + 0.05
+                s.flare(at, w, w * 1.7, 0.0, rgb(1.0, 0.46 - 0.26 * ph, 0.10 - 0.07 * ph), 1.9 * (1.0 - ph) * near)
+            }
+        } else {
+            s.solid_at(BALL, m.pos, math.Vec3.X.scale(0.038), math.Vec3.Y.scale(0.075 + 0.012 * f), math.Vec3.Z.scale(0.038), c, [9.0 * f, 0.0, 21.0, 0.0])
+        }
+        s.flare(m.pos, 1.15, 1.15, 0.0, c, 0.34 * f * near)
+        s.flare(m.pos, 0.36, 0.36, 0.0, c, 0.9 * f * near)
+    }
+}
+pub fn flicker(time: f32, i: u64) -> f32 {
+    let t = time + i.to_f32() * 7.3
+    0.90 + 0.06 * std.f32.sin(t * 9.1) + 0.05 * std.f32.sin(t * 17.3) + 0.03 * std.f32.sin(t * 31.7)
+}

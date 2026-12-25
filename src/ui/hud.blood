@@ -1,0 +1,263 @@
+/// Bars, lock marker, teaching prompts and the death card.
+namespace hem.hud
+
+@derive(Copy, Eq, Show)
+pub enum Tip { None, Move, Fight, Lock, Rally, Transform, Gun, Tear, Vial, Rest, Breath, Soon }
+
+/// Which prompt is up, and what the player has already shown they know.
+pub struct Hud {
+    pub tip: Tip = .None
+    tip_t: f32 = 0.0
+    known: u32 = 0
+    hits: u32 = 0
+    walked: f32 = 0.0
+    lost_t: f32 = 0.0
+    clear_t: f32 = 0.0
+    night: u32 = 0
+    night_t: f32 = 99.0
+    /// Time left on the "too soon" hint.
+    soon: f32 = 0.0
+    dead_t: f32 = 0.0
+    stam_red: f32 = 0.0
+    hp_shown: f32 = 100.0
+    pub hurt: f32 = 0.0
+}
+
+priv fn bit(t: Tip) -> u32 {
+    match t {
+        .None => 0
+        .Move => 1
+        .Fight => 2
+        .Lock => 4
+        .Rally => 8
+        .Transform => 16
+        .Gun => 32
+        .Tear => 64
+        .Vial => 128
+        .Rest => 256
+        .Breath => 512
+        .Soon => 1024
+    }
+}
+priv fn Hud.learn(mut h: Hud, t: Tip) { h.known |= bit(t) }
+priv fn Hud.knows(h: Hud, t: Tip) -> bool { h.known & bit(t) != 0 }
+
+pub fn Hud.step(mut h: Hud, w: hem.sim.World) {
+    let dt = hem.sim.DT
+    h.hurt = std.f32.max(0.0, h.hurt - dt * 1.6)
+    h.stam_red = std.f32.max(0.0, h.stam_red - dt * 2.5)
+    h.hp_shown = hem.sim.ease_to(h.hp_shown, w.p.hp, 14.0)
+    h.walked += w.p.vel.length() * dt
+    if w.p.state == .Dead { h.dead_t += dt } else { h.dead_t = 0.0 }
+    if w.cleared { h.clear_t += dt } else { h.clear_t = 0.0 }
+    h.soon -= dt
+    h.night_t += dt
+    if w.night != h.night {
+        h.night = w.night
+        h.night_t = 0.0
+    }
+    if w.p.lock != 0 { h.learn(.Lock) }
+    if h.walked > 3.0 { h.learn(.Move) }
+    for e in w.events {
+        match e.kind {
+            .Hit | .HitHeavy => {
+                h.hits += 1
+                if h.hits >= 3 { h.learn(.Fight) }
+            }
+            .Hurt | .HurtHeavy => { h.hurt = 1.0 }
+            .Rally => { h.learn(.Rally) }
+            .Transform => { h.learn(.Transform) }
+            .Parry => { h.learn(.Gun) }
+            .Early => { h.soon = 2.2 }
+            .Gore => { h.learn(.Tear) }
+            .Heal => { h.learn(.Vial) }
+            .Lantern => { h.learn(.Rest) }
+            .Exhausted => { h.stam_red = 1.0 }
+            .Die => { h.hurt = 1.0 }
+            _ => {}
+        }
+    }
+    let near: f32 = 99.0
+    let open = false
+    for f in w.foes {
+        if f.state == .Dead { continue }
+        if f.state != .Idle { near = std.f32.min(near, f.pos.sub(w.p.pos).length()) }
+        if f.state == .Parried { open = true }
+    }
+    // the most urgent lesson wins
+    let want: Tip = if w.p.state == .Dead { .None
+    } else if open { .Tear
+    } else if w.p.hp < 45.0 && w.p.vials > 0 && !h.knows(.Vial) { .Vial
+    } else if h.soon > 0.0 && !h.knows(.Gun) { .Soon
+    } else if w.p.winded && near < 6.0 && !h.knows(.Breath) { .Breath
+    } else if !h.knows(.Rally) && w.p.rally > w.p.hp + 6.0 && near < 5.0 { .Rally
+    } else if near < 12.0 && !h.knows(.Lock) { .Lock
+    } else if near < 9.0 && !h.knows(.Fight) { .Fight
+    } else if near < 9.0 && w.kills >= 1 && !h.knows(.Transform) { .Transform
+    } else if near < 9.0 && w.kills >= 2 && !h.knows(.Gun) { .Gun
+    } else if w.cleared && h.clear_t > 2.5 { .Rest
+    } else if near > 20.0 && (w.p.hp < w.p.max_hp || w.p.vials < 5 || w.p.bullets < hem.sim.MAX_BULLETS) && w.p.pos.sub(w.level.lantern).length() < hem.sim.REST_REACH && w.time > 6.0 { .Rest
+    } else if !h.knows(.Move) { .Move
+    } else { .None }
+    if want != h.tip {
+        // let a prompt be read before swapping it for a lesser one
+        if want == .Tear || want == .Vial || want == .Soon || h.tip == .None || h.tip_t > 1.4 {
+            h.tip = want
+            h.tip_t = 0.0
+        }
+    }
+    h.tip_t += dt
+    // locking on is a choice: offer it once, then get to the fighting
+    if h.tip == .Lock && h.tip_t > 2.6 { h.learn(.Lock) }
+    if h.tip == .Breath && h.tip_t > 2.6 { h.learn(.Breath) }
+}
+
+@derive(Copy, Eq)
+pub enum Pad { Keys, Letters, Shapes }
+
+/// The label for an action on the device in use.
+pub fn key_name(b: u32, pad: Pad) -> str {
+    let i: u64 = match pad {
+        .Keys => 0
+        .Letters => 1
+        .Shapes => 2
+    }
+    if b == hem.sim.B_LIGHT { return ["LEFT CLICK", "RB", "R1"][i].clone() }
+    if b == hem.sim.B_HEAVY { return ["RIGHT CLICK", "RT", "R2"][i].clone() }
+    if b == hem.sim.B_DODGE { return ["SPACE", "B", "CIRCLE"][i].clone() }
+    if b == hem.sim.B_TRANSFORM { return ["C", "LB", "L1"][i].clone() }
+    if b == hem.sim.B_GUN { return ["F", "LT", "L2"][i].clone() }
+    if b == hem.sim.B_HEAL { return ["R", "Y", "TRIANGLE"][i].clone() }
+    if b == hem.sim.B_LOCK { return ["Q", "R3", "R3"][i].clone() }
+    if b == hem.sim.B_USE { return ["E", "A", "CROSS"][i].clone() }
+    ["SHIFT", "L3", "L3"][i].clone()
+}
+
+priv fn row(mut u: hem.ui.Ui, y: f32, items: [(str, str)], a: f32) {
+    let k = u.k
+    let size = 21.0 * k
+    let total: f32 = 0.0
+    for it in items {
+        if it.0 != "" { total += u.measure(it.0, size * 0.82, 0.06) + 34.0 * k }
+        total += u.measure(it.1, size, 0.06) + 40.0 * k
+    }
+    let x = u.w * 0.5 - (total - 40.0 * k) * 0.5
+    u.glow(u.w * 0.5, y + size * 0.5, total * 1.7, size * 5.5, 0.8, hem.ui.BLACK.fade(0.55 * a))
+    for it in items {
+        if it.0 != "" {
+            let kw = u.measure(it.0, size * 0.82, 0.06)
+            u.rect(x, y - 8.0 * k, kw + 20.0 * k, size + 16.0 * k, 6.0 * k, hem.ui.Rgba { r: 0.05, g: 0.05, b: 0.06, a: 0.85 * a })
+            u.ring(x, y - 8.0 * k, kw + 20.0 * k, size + 16.0 * k, 6.0 * k, 1.0 * k, hem.ui.BONE.fade(0.8 * a))
+            u.text(it.0, x + 12.0 * k, y + size * 0.09, size * 0.82, 0.06, hem.ui.BONE.fade(a))
+            x += kw + 34.0 * k
+        }
+        u.text(it.1, x, y, size, 0.06, hem.ui.BONE.fade(a))
+        x += u.measure(it.1, size, 0.06) + 40.0 * k
+    }
+}
+
+pub fn Hud.draw(h: Hud, mut u: hem.ui.Ui, w: hem.sim.World, vp: math.Mat4, pad: Pad) {
+    let k = u.k
+    let p = w.p
+    // foes: a bar only once hurt, and a mark on the locked one
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        let locked = p.lock == i + 1
+        let head = f.pos.add(math.Vec3.new(0.0, 2.02, 0.0))
+        if (f.bar_t > 0.0 || locked && f.hp < f.max_hp) && !(f.state == .Dead && f.t > 0.7) {
+            if hem.render.project(vp, head, u.w, u.h) is .Some(at) {
+                let bw = 104.0 * k
+                let x = at.0 - bw * 0.5
+                u.rect(x - 2.0 * k, at.1 - 2.0 * k, bw + 4.0 * k, 9.0 * k, 2.0 * k, hem.ui.BLACK.fade(0.75))
+                u.rect(x, at.1, bw * f.hp_shown / f.max_hp, 5.0 * k, 1.0, hem.ui.Rgba { r: 0.85, g: 0.70, b: 0.45, a: 0.9 })
+                u.rect(x, at.1, if f.hp > 0.0 { std.f32.max(4.0 * k, bw * f.hp / f.max_hp) } else { 0.0 }, 5.0 * k, 1.0, hem.ui.Rgba { r: 0.72, g: 0.05, b: 0.06 })
+            }
+        }
+        if locked {
+            if hem.render.project(vp, f.pos.add(math.Vec3.new(0.0, 1.22, 0.0)), u.w, u.h) is .Some(at) {
+                u.glow(at.0, at.1, 34.0 * k, 34.0 * k, 1.0, hem.ui.BLACK.fade(0.7))
+                u.tilted(at.0, at.1, 13.0 * k, 13.0 * k, 0.785, hem.ui.BONE)
+            }
+        }
+    }
+    // health: blood held, blood that can still be won back, and the rest gone
+    let x = 64.0 * k
+    let y = 56.0 * k
+    let bw = 430.0 * k
+    u.rect(x - 4.0 * k, y - 4.0 * k, bw + 8.0 * k, 25.0 * k, 4.0 * k, hem.ui.BLACK.fade(0.72))
+    if p.rally > p.hp + 0.5 {
+        let pulse = 0.75 + 0.25 * std.f32.sin(w.time * 11.0)
+        u.rect(x, y, bw * p.rally / p.max_hp, 17.0 * k, 2.0 * k, hem.ui.Rgba { r: 0.95, g: 0.52, b: 0.16, a: pulse })
+    }
+    u.rect(x, y, bw * std.f32.min(h.hp_shown, p.hp) / p.max_hp, 17.0 * k, 2.0 * k, hem.ui.Rgba { r: 0.70, g: 0.04, b: 0.06 })
+    u.rect(x, y, bw * std.f32.min(h.hp_shown, p.hp) / p.max_hp, 5.0 * k, 2.0 * k, hem.ui.Rgba { r: 1.0, g: 0.45, b: 0.40, a: 0.35 })
+    let sy = y + 30.0 * k
+    let sw = 340.0 * k
+    u.rect(x - 4.0 * k, sy - 3.0 * k, sw + 8.0 * k, 15.0 * k, 3.0 * k, hem.ui.BLACK.fade(0.72))
+    let sr = h.stam_red
+    if sr > 0.0 { u.ring(x - 5.0 * k, sy - 4.0 * k, sw + 10.0 * k, 17.0 * k, 4.0 * k, 1.5 * k, hem.ui.Rgba { r: 0.95, g: 0.2, b: 0.15, a: sr }) }
+    if p.winded { sr = std.f32.max(sr, 0.6) }
+    u.rect(x, sy, sw * std.f32.max(0.0, p.stam) / 100.0, 9.0 * k, 2.0 * k, hem.ui.Rgba { r: 0.52 + 0.4 * sr, g: 0.66 - 0.4 * sr, b: 0.50 - 0.3 * sr })
+    // vials and bullets
+    let by = u.h - 104.0 * k
+    let low = if p.vials == 0 { 0.35f32 } else { 1.0 }
+    u.rect(x - 6.0 * k, by - 12.0 * k, 104.0 * k, 58.0 * k, 6.0 * k, hem.ui.BLACK.fade(0.55))
+    u.rect(x + 8.0 * k, by - 2.0 * k, 16.0 * k, 34.0 * k, 5.0 * k, hem.ui.Rgba { r: 0.75, g: 0.05, b: 0.07, a: low })
+    u.rect(x + 11.0 * k, by - 8.0 * k, 10.0 * k, 8.0 * k, 1.0 * k, hem.ui.BONE.fade(low))
+    u.text("${p.vials}", x + 40.0 * k, by + 1.0 * k, 28.0 * k, 0.0, hem.ui.BONE.fade(low))
+    u.text(key_name(hem.sim.B_HEAL, pad), x + 72.0 * k, by + 14.0 * k, 17.0 * k, 0.02, hem.ui.BONE.fade(0.7))
+    let gx = x + 118.0 * k
+    let dry = if p.bullets == 0 { 0.35f32 } else { 1.0 }
+    u.rect(gx - 6.0 * k, by - 12.0 * k, 122.0 * k, 58.0 * k, 6.0 * k, hem.ui.BLACK.fade(0.55))
+    u.rect(gx + 9.0 * k, by + 4.0 * k, 12.0 * k, 26.0 * k, 1.0 * k, hem.ui.Rgba { r: 0.72, g: 0.55, b: 0.28, a: dry })
+    u.rect(gx + 9.0 * k, by - 7.0 * k, 12.0 * k, 18.0 * k, 6.0 * k, hem.ui.Rgba { r: 0.80, g: 0.80, b: 0.84, a: dry })
+    u.text("${p.bullets}", gx + 36.0 * k, by + 1.0 * k, 28.0 * k, 0.0, hem.ui.BONE.fade(dry))
+    u.text(key_name(hem.sim.B_GUN, pad), gx + 88.0 * k, by + 14.0 * k, 17.0 * k, 0.02, hem.ui.BONE.fade(0.7))
+    // prompts
+    let a = std.f32.min(1.0, h.tip_t * 5.0)
+    let ty = u.h * 0.79
+    match h.tip {
+        .None => {}
+        .Move => row(mut u, ty, if pad == .Keys { [("W A S D", "MOVE"), ("MOUSE", "LOOK"), ("SHIFT", "RUN")] } else { [("L STICK", "MOVE"), ("R STICK", "LOOK"), (key_name(hem.sim.B_RUN, pad), "RUN")] }, a)
+        .Fight => row(mut u, ty, [(key_name(hem.sim.B_LIGHT, pad), "STRIKE"), (key_name(hem.sim.B_HEAVY, pad), "HEAVY (HOLD)"), (key_name(hem.sim.B_DODGE, pad), "DODGE")], a)
+        .Lock => row(mut u, ty, [(key_name(hem.sim.B_LOCK, pad), "LOCK ON")], a)
+        .Rally => row(mut u, ty, [("", "STRIKE BACK TO RECLAIM YOUR BLOOD")], a)
+        .Transform => row(mut u, ty, [(key_name(hem.sim.B_LIGHT, pad), "THEN"), (key_name(hem.sim.B_TRANSFORM, pad), "UNFOLD YOUR WEAPON")], a)
+        .Gun => row(mut u, ty, [(key_name(hem.sim.B_GUN, pad), "FIRE WHEN THEIR WEAPON GLINTS RED")], a)
+        .Tear => row(mut u, ty, [(key_name(hem.sim.B_LIGHT, pad), "TEAR IT OPEN")], a)
+        .Vial => row(mut u, ty, [(key_name(hem.sim.B_HEAL, pad), "BLOOD VIAL")], a)
+        .Rest => {
+            // the key appears only where it works
+            if p.pos.sub(w.level.lantern).length() >= hem.sim.REST_REACH {
+                row(mut u, ty, [("", "THE NIGHT IS NOT OVER - RETURN TO THE BLUE LANTERN")], a)
+            } else {
+                row(mut u, ty, [(key_name(hem.sim.B_USE, pad), if w.cleared { "REST - THEY WILL RISE HUNGRIER" } else { "REST" })], a)
+            }
+        }
+        .Breath => row(mut u, ty, [("", "OUT OF BREATH - BACK OFF AND RECOVER")], a)
+        .Soon => row(mut u, ty, [("", "TOO SOON - FIRE ON THE RED GLINT")], a)
+    }
+    if h.dead_t > 0.25 {
+        let t = std.f32.min(1.0, (h.dead_t - 0.25) * 2.2)
+        u.rect(0.0, u.h * 0.42, u.w, u.h * 0.16, 0.0, hem.ui.BLACK.fade(0.7 * t))
+        u.text_mid("YOU BLED OUT", u.w * 0.5, u.h * 0.468, 66.0 * k, 0.10 + 0.05 * h.dead_t, hem.ui.Rgba { r: 0.78, g: 0.05, b: 0.06, a: t })
+    }
+    if h.night_t > 0.4 && h.night_t < 4.0 && w.night > 0 {
+        let t = std.f32.min(1.0, std.f32.min(h.night_t - 0.4, 4.0 - h.night_t))
+        u.rect(0.0, u.h * 0.20, u.w, u.h * 0.13, 0.0, hem.ui.BLACK.fade(0.55 * t))
+        let name = if w.night == 1 { "THE SECOND NIGHT" } else if w.night == 2 { "THE THIRD NIGHT" } else { "NIGHT ${w.night + 1}" }
+        u.text_mid(name, u.w * 0.5, u.h * 0.24, 50.0 * k, 0.12, hem.ui.Rgba { r: 0.86, g: 0.12, b: 0.10, a: t })
+    }
+    if h.clear_t > 0.8 && h.clear_t < 6.0 {
+        let t = std.f32.min(1.0, std.f32.min(h.clear_t - 0.8, 6.0 - h.clear_t))
+        u.rect(0.0, u.h * 0.20, u.w, u.h * 0.13, 0.0, hem.ui.BLACK.fade(0.55 * t))
+        u.text_mid("THE YARD IS QUIET", u.w * 0.5, u.h * 0.24, 50.0 * k, 0.12, hem.ui.BONE.fade(t))
+    }
+}
+
+pub fn paused(mut u: hem.ui.Ui) {
+    let k = u.k
+    u.rect(0.0, 0.0, u.w, u.h, 0.0, hem.ui.BLACK.fade(0.55))
+    u.text_mid("PAUSED", u.w * 0.5, u.h * 0.40, 58.0 * k, 0.14, hem.ui.BONE)
+    row(mut u, u.h * 0.54, [("ESC", "RESUME"), ("X", "LEAVE"), ("F11", "FULL SCREEN")], 1.0)
+}

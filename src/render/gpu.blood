@@ -1,0 +1,198 @@
+/// Thin GPU helpers over SDL_GPU: device, pipelines, static uploads and texture readback.
+namespace hem.gpu
+
+@derive(Show) pub struct GpuError { pub what: str }
+
+@derive(Copy)
+pub struct Device { pub dev: u64, pub win: u64, pub swap_fmt: u32, pub msl: bool }
+
+@derive(Copy)
+pub struct Target { pub tex: u64, pub w: u32, pub h: u32, pub fmt: u32 }
+
+/// A storage buffer refilled every frame through a cycled transfer buffer.
+@derive(Copy)
+pub struct Stream { pub buf: u64, pub xfer: u64, pub cap: u32 }
+
+priv fn ok(h: u64, what: str) -> u64 needs { hem.sdl.Sdl } fails { GpuError } {
+    if h == 0 { fail GpuError { what: "$what: ${hem.sdl.error()}" } }
+    h
+}
+
+pub fn open(win: u64) -> Device needs { hem.sdl.Sdl } fails { GpuError } {
+    let dev = ok(hem.sdl.Sdl.create_device(hem.sdl.SHADERFORMAT_SPIRV | hem.sdl.SHADERFORMAT_MSL, false, 0), "no supported GPU")?
+    let fmt = hem.sdl.FMT_RGBA8
+    if win != 0 {
+        if !hem.sdl.Sdl.claim_window(dev, win) { fail GpuError { what: "claim window: ${hem.sdl.error()}" } }
+        fmt = hem.sdl.Sdl.swapchain_format(dev, win)
+    }
+    let msl = (hem.sdl.Sdl.shader_formats(dev) & hem.sdl.SHADERFORMAT_MSL) != 0
+    Device { dev, win, swap_fmt: fmt, msl }
+}
+
+/// Loads a compiled shader by source name, such as `grey.vert`. Its `.txt` holds the binding counts.
+priv fn shader(d: Device, dir: str, name: str) -> u64 needs { hem.sdl.Sdl, std.sys.Fs } fails { GpuError } {
+    let ext = if d.msl { "msl" } else { "spv" }
+    let path = "$dir/$name.$ext"
+    let code = try { std.sys.Fs.read(path)? } catch { _ => fail GpuError { what: "missing shader $path" } }
+    // Metal source is read as a C string.
+    code.push(0)
+    let counts_text = try { std.sys.Fs.read_text("$dir/$name.txt")? } catch { _ => fail GpuError { what: "missing $name.txt" } }
+    let n: Vec<u32> = []
+    for part in counts_text.trim().split(" ") { n.push((std.num.parse_u64(part) ?? 0).to_u32()) }
+    let entry = if d.msl { c"main0" } else { c"main" }
+    let info = hem.sdl.ShaderInfo {
+        code_size: if d.msl { code.len() } else { code.len() - 1 }
+        code: hem.sdl.Sdl.addr_u8(code, code, 0)
+        entry: entry.as_ptr()
+        format: if d.msl { hem.sdl.SHADERFORMAT_MSL } else { hem.sdl.SHADERFORMAT_SPIRV }
+        stage: if name.ends_with(".vert") { 0 } else { 1 }
+        samplers: n[0]
+        storage_buffers: n[1]
+        uniform_buffers: n[2]
+    }
+    let h = hem.sdl.Sdl.create_shader(d.dev, info)
+    // `code` must outlive the call above.
+    if code.len() == 0 { fail GpuError { what: "empty shader $name" } }
+    ok(h, name)?
+}
+
+@derive(Copy, Eq) pub enum BlendMode { Opaque, Alpha, Add, Premul }
+
+pub struct PipeSpec {
+    pub vs: str
+    pub fs: str
+    pub colors: Vec<u32>
+    pub blend: BlendMode = .Opaque
+    pub depth: bool = false
+    pub depth_write: bool = true
+    /// SDL_GPUCompareOp: 4 is less-or-equal, 3 is equal.
+    pub depth_op: u32 = 4
+    /// 0 none, 1 front, 2 back
+    pub cull: u32 = 2
+    pub bias: f32 = 0.0
+    pub bias_slope: f32 = 0.0
+}
+
+priv fn blend_state(m: BlendMode) -> hem.sdl.Blend {
+    match m {
+        .Opaque => hem.sdl.Blend {}
+        .Alpha => hem.sdl.Blend { src_color: 7, dst_color: 8, color_op: 1, src_alpha: 2, dst_alpha: 8, alpha_op: 1, enable: true }
+        .Add => hem.sdl.Blend { src_color: 7, dst_color: 2, color_op: 1, src_alpha: 1, dst_alpha: 2, alpha_op: 1, enable: true }
+        .Premul => hem.sdl.Blend { src_color: 2, dst_color: 8, color_op: 1, src_alpha: 2, dst_alpha: 8, alpha_op: 1, enable: true }
+    }
+}
+
+pub fn pipeline(d: Device, dir: str, s: PipeSpec) -> u64 needs { hem.sdl.Sdl, std.sys.Fs } fails { GpuError } {
+    let vs = shader(d, dir, s.vs)?
+    let fs = shader(d, dir, s.fs)?
+    let descs: Vec<hem.sdl.ColorDesc> = []
+    for f in s.colors { descs.push(hem.sdl.ColorDesc { format: f, blend: blend_state(s.blend) }) }
+    let info = hem.sdl.PipelineInfo {
+        vs, fs
+        cull: s.cull
+        bias_const: s.bias
+        bias_slope: s.bias_slope
+        bias_on: s.bias != 0.0 || s.bias_slope != 0.0
+        back: hem.sdl.StencilOp {}
+        front_st: hem.sdl.StencilOp {}
+        depth_compare: s.depth_op
+        depth_test: s.depth
+        depth_write: s.depth && s.depth_write
+        color_descs: if descs.len() > 0 { hem.sdl.Sdl.addr_desc(descs, descs, 0) } else { 0 }
+        num_color: descs.len().to_u32()
+        depth_format: if s.depth { hem.sdl.FMT_D32F } else { 0 }
+        has_depth: s.depth
+    }
+    let h = hem.sdl.Sdl.create_pipeline(d.dev, info)
+    // `descs` must outlive the call above.
+    if descs.len() != s.colors.len() { fail GpuError { what: "pipeline targets" } }
+    hem.sdl.Sdl.release_shader(d.dev, vs)
+    hem.sdl.Sdl.release_shader(d.dev, fs)
+    ok(h, "${s.vs} + ${s.fs}")?
+}
+
+pub fn target(d: Device, w: u32, h: u32, fmt: u32) -> Target needs { hem.sdl.Sdl } fails { GpuError } {
+    let kind = if fmt == hem.sdl.FMT_D32F { hem.sdl.USAGE_DEPTH } else { hem.sdl.USAGE_COLOR }
+    let tex = ok(hem.sdl.Sdl.create_texture(d.dev, hem.sdl.TextureInfo { format: fmt, usage: kind | hem.sdl.USAGE_SAMPLER, w, h }), "render target")?
+    Target { tex, w, h, fmt }
+}
+
+pub fn stream(d: Device, bytes: u32) -> Stream needs { hem.sdl.Sdl } fails { GpuError } {
+    let buf = ok(hem.sdl.Sdl.create_buffer(d.dev, hem.sdl.BufferInfo { usage: hem.sdl.BUF_STORAGE, size: bytes }), "stream buffer")?
+    let xfer = ok(hem.sdl.Sdl.create_transfer(d.dev, hem.sdl.BufferInfo { usage: 0, size: bytes }), "stream upload")?
+    Stream { buf, xfer, cap: bytes }
+}
+
+/// Replaces the stream's contents with `data`, dropping what does not fit.
+pub fn Stream.fill(s: Stream, d: Device, copy: u64, data: [f32]) needs { hem.sdl.Sdl } {
+    let bytes = std.num.min(data.len() * 4, s.cap.to_u64())
+    if bytes == 0 { return }
+    let p = hem.sdl.Sdl.map_transfer(d.dev, s.xfer, true)
+    if p == 0 { return }
+    let _ = hem.sdl.Sdl.copy_in_f32(p, data, bytes)
+    hem.sdl.Sdl.unmap_transfer(d.dev, s.xfer)
+    hem.sdl.Sdl.upload_buffer(copy, hem.sdl.BufferBinding { buffer: s.xfer }, hem.sdl.BufferRegion { buffer: s.buf, size: bytes.to_u32() }, true)
+}
+
+/// Uploads a buffer that never changes.
+pub fn static_f32(d: Device, usage: u32, data: [f32]) -> u64 needs { hem.sdl.Sdl } fails { GpuError } {
+    let bytes = (data.len() * 4).to_u32()
+    let buf = ok(hem.sdl.Sdl.create_buffer(d.dev, hem.sdl.BufferInfo { usage, size: bytes }), "static buffer")?
+    let x = ok(hem.sdl.Sdl.create_transfer(d.dev, hem.sdl.BufferInfo { usage: 0, size: bytes }), "upload")?
+    let _ = hem.sdl.Sdl.copy_in_f32(ok(hem.sdl.Sdl.map_transfer(d.dev, x, false), "upload memory")?, data, bytes.to_u64())
+    finish_static(d, buf, x, bytes)
+    buf
+}
+
+pub fn static_u32(d: Device, usage: u32, data: [u32]) -> u64 needs { hem.sdl.Sdl } fails { GpuError } {
+    let bytes = (data.len() * 4).to_u32()
+    let buf = ok(hem.sdl.Sdl.create_buffer(d.dev, hem.sdl.BufferInfo { usage, size: bytes }), "static buffer")?
+    let x = ok(hem.sdl.Sdl.create_transfer(d.dev, hem.sdl.BufferInfo { usage: 0, size: bytes }), "upload")?
+    let _ = hem.sdl.Sdl.copy_in_u32(ok(hem.sdl.Sdl.map_transfer(d.dev, x, false), "upload memory")?, data, bytes.to_u64())
+    finish_static(d, buf, x, bytes)
+    buf
+}
+
+priv fn finish_static(d: Device, buf: u64, x: u64, bytes: u32) needs { hem.sdl.Sdl } {
+    hem.sdl.Sdl.unmap_transfer(d.dev, x)
+    let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+    let cp = hem.sdl.Sdl.begin_copy(cmd)
+    hem.sdl.Sdl.upload_buffer(cp, hem.sdl.BufferBinding { buffer: x }, hem.sdl.BufferRegion { buffer: buf, size: bytes }, false)
+    hem.sdl.Sdl.end_copy(cp)
+    let _ = hem.sdl.Sdl.submit(cmd)
+    hem.sdl.Sdl.release_transfer(d.dev, x)
+}
+
+/// Uploads an 8-bit texture: one byte per texel for R8, four for RGBA8.
+pub fn static_texture(d: Device, w: u32, h: u32, fmt: u32, data: [u8]) -> u64 needs { hem.sdl.Sdl } fails { GpuError } {
+    let tex = ok(hem.sdl.Sdl.create_texture(d.dev, hem.sdl.TextureInfo { format: fmt, usage: hem.sdl.USAGE_SAMPLER, w, h }), "texture")?
+    let bytes = data.len().to_u32()
+    let x = ok(hem.sdl.Sdl.create_transfer(d.dev, hem.sdl.BufferInfo { usage: 0, size: bytes }), "upload")?
+    let _ = hem.sdl.Sdl.copy_in_u8(ok(hem.sdl.Sdl.map_transfer(d.dev, x, false), "upload memory")?, data, data.len())
+    hem.sdl.Sdl.unmap_transfer(d.dev, x)
+    let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+    let cp = hem.sdl.Sdl.begin_copy(cmd)
+    hem.sdl.Sdl.upload_texture(cp, hem.sdl.TexTransfer { buffer: x, pitch: w, rows: h }, hem.sdl.TexRegion { texture: tex, w, h }, false)
+    hem.sdl.Sdl.end_copy(cp)
+    let _ = hem.sdl.Sdl.submit(cmd)
+    hem.sdl.Sdl.release_transfer(d.dev, x)
+    tex
+}
+
+/// Reads an RGBA8 target back to the CPU.
+pub fn read_back(d: Device, t: Target) -> Vec<u8> needs { hem.sdl.Sdl } fails { GpuError } {
+    let bytes = t.w * t.h * 4
+    let x = ok(hem.sdl.Sdl.create_transfer(d.dev, hem.sdl.BufferInfo { usage: 1, size: bytes }), "readback")?
+    let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+    let cp = hem.sdl.Sdl.begin_copy(cmd)
+    hem.sdl.Sdl.download_texture(cp, hem.sdl.TexRegion { texture: t.tex, w: t.w, h: t.h }, hem.sdl.TexTransfer { buffer: x, pitch: t.w, rows: t.h })
+    hem.sdl.Sdl.end_copy(cp)
+    let _ = hem.sdl.Sdl.submit(cmd)
+    let _ = hem.sdl.Sdl.wait_idle(d.dev)
+    let out: Vec<u8> = Vec.filled(bytes.to_u64(), 0)
+    let p = ok(hem.sdl.Sdl.map_transfer(d.dev, x, false), "readback memory")?
+    let _ = hem.sdl.Sdl.copy_out_u8(mut out, p, bytes.to_u64())
+    hem.sdl.Sdl.unmap_transfer(d.dev, x)
+    hem.sdl.Sdl.release_transfer(d.dev, x)
+    out
+}

@@ -1,0 +1,103 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Vtx
+{
+    float4 pos;
+    float4 nrm;
+    float4 col;
+    float4 skin;
+};
+
+struct Vtx_1
+{
+    float4 pos;
+    float4 nrm;
+    float4 col;
+    float4 skin;
+};
+
+struct VtxBuf
+{
+    Vtx_1 v[1];
+};
+
+struct Inst
+{
+    float4 r0;
+    float4 r1;
+    float4 r2;
+    float4 color;
+    float4 param;
+};
+
+struct Inst_1
+{
+    float4 r0;
+    float4 r1;
+    float4 r2;
+    float4 color;
+    float4 param;
+};
+
+struct InstBuf
+{
+    Inst_1 i[1];
+};
+
+struct DrawU
+{
+    uint4 base;
+};
+
+struct FrameU
+{
+    float4x4 vp;
+    float4x4 svp;
+    float4x4 inv;
+    float4 cam;
+    float4 sun;
+    float4 misc;
+    float4 moon;
+    float4 lights[32];
+};
+
+struct main0_out
+{
+    float2 o_uv [[user(locn0)]];
+    float4 o_col [[user(locn1)]];
+    float4 o_param [[user(locn2)]];
+    float4 gl_Position [[position]];
+};
+
+vertex main0_out main0(const device VtxBuf& vtx_buf [[buffer(2)]], constant FrameU& u [[buffer(0)]], const device InstBuf& inst_buf [[buffer(3)]], constant DrawU& d [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    Vtx v;
+    v.pos = vtx_buf.v[int(gl_VertexIndex)].pos;
+    v.nrm = vtx_buf.v[int(gl_VertexIndex)].nrm;
+    v.col = vtx_buf.v[int(gl_VertexIndex)].col;
+    v.skin = vtx_buf.v[int(gl_VertexIndex)].skin;
+    uint _56 = uint(int(gl_InstanceIndex)) + d.base.x;
+    Inst n;
+    n.r0 = inst_buf.i[_56].r0;
+    n.r1 = inst_buf.i[_56].r1;
+    n.r2 = inst_buf.i[_56].r2;
+    n.color = inst_buf.i[_56].color;
+    n.param = inst_buf.i[_56].param;
+    float4 p = float4(v.pos.xyz, 1.0);
+    out.o_uv = v.pos.xy;
+    out.o_col = n.color;
+    out.o_param = n.param;
+    float3 w = float3(dot(n.r0, p), dot(n.r1, p), dot(n.r2, p));
+    if (n.param.y > 0.5)
+    {
+        float2 c = v.pos.xy + float2(0.5);
+        w = mix(mix(n.r0.xyz, n.r1.xyz, float3(c.x)), mix(n.r2.xyz, float3(n.r0.w, n.r1.w, n.r2.w), float3(c.x)), float3(c.y));
+    }
+    out.gl_Position = u.vp * float4(w, 1.0);
+    return out;
+}
+

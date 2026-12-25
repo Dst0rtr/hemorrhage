@@ -1,0 +1,115 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, uint Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+// Implementation of signed integer mod accurate to SPIR-V specification
+template<typename Tx, typename Ty>
+inline Tx spvSMod(Tx x, Ty y)
+{
+    Tx remainder = x - y * (x / y);
+    return select(Tx(remainder + y), remainder, remainder == 0 || (x >= 0) == (y >= 0));
+}
+
+struct Quad
+{
+    float4 rect;
+    float4 uv;
+    float4 color;
+    float4 param;
+};
+
+struct Quad_1
+{
+    float4 rect;
+    float4 uv;
+    float4 color;
+    float4 param;
+};
+
+struct QuadBuf
+{
+    Quad_1 q[1];
+};
+
+struct UiU
+{
+    float4 res;
+};
+
+constant spvUnsafeArray<float2, 6> _50 = spvUnsafeArray<float2, 6>({ float2(0.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(0.0, 1.0), float2(1.0, 0.0), float2(1.0) });
+
+struct main0_out
+{
+    float2 o_uv [[user(locn0)]];
+    float4 o_col [[user(locn1)]];
+    float4 o_param [[user(locn2)]];
+    float4 o_local [[user(locn3)]];
+    float4 gl_Position [[position]];
+};
+
+vertex main0_out main0(const device QuadBuf& quad_buf [[buffer(1)]], constant UiU& u [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    int _22 = int(gl_VertexIndex) / 6;
+    Quad q;
+    q.rect = quad_buf.q[_22].rect;
+    q.uv = quad_buf.q[_22].uv;
+    q.color = quad_buf.q[_22].color;
+    q.param = quad_buf.q[_22].param;
+    float2 c = _50[spvSMod(int(gl_VertexIndex), 6)];
+    float2 p = q.rect.xy + (q.rect.zw * c);
+    float s = sin(q.param.w);
+    float k = cos(q.param.w);
+    float2 m = q.rect.xy + (q.rect.zw * 0.5);
+    float2 d = p - m;
+    p = m + float2((d.x * k) - (d.y * s), (d.x * s) + (d.y * k));
+    out.o_uv = mix(q.uv.xy, q.uv.zw, c);
+    out.o_col = q.color;
+    out.o_param = q.param;
+    out.o_local = float4((c - float2(0.5)) * q.rect.zw, q.rect.zw * 0.5);
+    out.gl_Position = float4(((p.x / u.res.x) * 2.0) - 1.0, 1.0 - ((p.y / u.res.y) * 2.0), 0.0, 1.0);
+    return out;
+}
+

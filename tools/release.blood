@@ -1,0 +1,266 @@
+/// Builds every download from the committed source: `blood run hem.release.main`.
+///
+/// Runs on an Apple Silicon Mac with the Xcode command line tools. The Windows and Linux builds are
+/// linked with Zig (`brew install zig`), which brings the system libraries they need.
+/// SDL3's own files go in .release/sdl3 first, all of one version:
+///
+///   LICENSE.txt
+///   macos/SDL3.framework         from SDL's .dmg (SDL3.xcframework/macos-arm64_x86_64)
+///   windows/SDL3.dll, SDL3.lib   from SDL's VC.zip (lib/x64)
+///   linux-x64/libSDL3.so.0       built from SDL's source, for glibc 2.31
+///   linux-arm64/libSDL3.so.0     the same
+///
+/// The packages and their checksums land in .release/out. The folder has a dot because Blood reads every
+/// other folder in a package, and stops at the links inside a Mac framework.
+namespace hem.release
+
+const SDL: str = ".release/sdl3"
+const OUT: str = ".release/out"
+/// Set for the compiler's sake while it builds: the system it is to link for. See `link`.
+const ROLE: str = "HEMORRHAGE_LINK"
+
+@derive(Copy, Eq)
+enum System { MacArm, MacIntel, Windows, LinuxIntel, LinuxArm }
+
+/// The compiler's name for a system, which is also ours.
+priv fn System.name(s: System) -> str {
+    match s {
+        .MacArm => "macos-arm64"
+        .MacIntel => "macos-x64"
+        .Windows => "windows-x64"
+        .LinuxIntel => "linux-x64"
+        .LinuxArm => "linux-arm64"
+    }
+}
+priv fn System.mac(s: System) -> bool { s == .MacArm || s == .MacIntel }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        if std.sys.Env.var(ROLE) is .Some(name) { return link(name)? }
+        release()?
+        0
+    } catch { hem.shell.Stop { why } => { std.sys.Stdio.eprintln(why); 1 } }
+}
+
+priv fn release() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem.shell.Stop } {
+    hem.shell.at_home()?
+    if !std.text.trim(hem.shell.run("git", ["status", "--porcelain"])?).is_empty() { fail hem.shell.stop("commit first: a release is built from a commit") }
+    let commit = std.text.trim(hem.shell.run("git", ["rev-parse", "HEAD"])?)
+    let version = between(hem.shell.read("package.blood")?, "version: \"", "\"")?
+    clear(OUT)?
+    hem.shell.folder(OUT)?
+    // the everyday SDL3 steps aside while each system's own takes its place
+    let kept = hem.shell.there("native/lib")
+    if kept { hem.shell.run("mv", ["native/lib", "native/lib.kept"])? }
+    let went: Option<str> = try { packages(version, commit)?; Option.None } catch { hem.shell.Stop { why } => Option.Some(why) }
+    clear("native/lib")?
+    if kept { hem.shell.run("mv", ["native/lib.kept", "native/lib"])? }
+    if went is .Some(why) { fail hem.shell.stop(why) }
+}
+
+priv fn packages(version: str, commit: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem.shell.Stop } {
+    let sums = ""
+    for s in [System.MacArm, System.MacIntel, System.Windows, System.LinuxIntel, System.LinuxArm] {
+        let name = "hemorrhage-v$version-${s.name()}"
+        let dir = "$OUT/$name"
+        hem.shell.folder(dir)?
+        borrow_sdl(s)?
+        compile(s)?
+        if s.mac() { app(s, dir, version)? } else { loose(s, dir)? }
+        notices(s, dir, version, commit)?
+        // everyone on the machine may read it, not only whoever unpacks it
+        hem.shell.run("chmod", ["-R", "u+rwX,go+rX", dir.clone()])?
+        nothing_private(dir)?
+        let file = pack(s, name)?
+        let bytes = try { std.sys.Fs.read("$OUT/$file")? } catch { _ => fail hem.shell.stop("cannot read $file") }
+        sums.push("${hex(std.crypto.sha256(bytes))}  $file\n")
+        std.sys.Stdio.eprintln("$file  ${bytes.len()} bytes")
+    }
+    hem.shell.write("$OUT/SHA256SUMS.txt", sums)?
+}
+
+/// Puts this system's SDL3 where the package looks for it.
+priv fn borrow_sdl(s: System) needs { std.sys.Fs } fails { hem.shell.Stop } {
+    clear("native/lib")?
+    hem.shell.folder("native/lib")?
+    let (from, to) = match s {
+        .MacArm | .MacIntel => ("macos/SDL3.framework/Versions/A/SDL3", "libSDL3.dylib")
+        .Windows => ("windows/SDL3.lib", "SDL3.lib")
+        _ => ("${s.name()}/libSDL3.so.0", "libSDL3.so")
+    }
+    hem.shell.copy("$SDL/$from", "native/lib/$to")?
+}
+
+priv fn exe(s: System) -> str { "$OUT/bin-${s.name()}${if s == .Windows { ".exe" } else { "" }}" }
+
+priv fn compile(s: System) needs { std.sys.Process, std.sys.Env } fails { hem.shell.Stop } {
+    let args: Vec<str> = ["build", "--release", "--target", s.name(), "-o", exe(s)]
+    // Intel Macs only link when the whole program is compiled as one
+    if s == .MacIntel { for a in ["--lto", "full"] { args.push(a.clone()) } }
+    let c = hem.shell.command("blood", args)
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if k != "BLOOD_CC" && k != "BLOOD_CPU" { env.push("$k=$v") } }
+    // any 64-bit processor, not only ones like this machine's
+    if s != .MacArm { env.push("BLOOD_CPU=generic") }
+    if !s.mac() {
+        // the compiler calls its C compiler to link; for other systems that is this very program
+        let me = try { std.sys.Process.self_path()? } catch { _ => fail hem.shell.stop("cannot find my own path") }
+        env.push("BLOOD_CC=$me")
+        env.push("$ROLE=${s.name()}")
+        env.push("ZIG_LOCAL_CACHE_DIR=out/zig")
+        env.push("ZIG_GLOBAL_CACHE_DIR=out/zig")
+    }
+    c.env = .Some(env)
+    let o = try { std.sys.Process.run_status(c)? } catch { _ => fail hem.shell.stop("blood could not be started; is it on the path?") }
+    if !hem.shell.ended_well(o) { fail hem.shell.stop("${s.name()}: ${o.stdout}${o.stderr}") }
+}
+
+/// Stands in for the C compiler while Blood builds for another system. Compiling is Clang's work as ever;
+/// the final link goes to Zig, less the flags that only the system's own linker would know.
+priv fn link(name: str) -> u8 needs { std.sys.Process, std.sys.Env } fails { hem.shell.Stop } {
+    let given = std.os.args()
+    if given.contains("-c") || given.contains("--version") { return hem.shell.hand_over("clang", given)? }
+    let windows = name == "windows-x64"
+    let args: Vec<str> = ["cc", "-target", match name {
+        "windows-x64" => "x86_64-windows-gnu"
+        "linux-x64" => "x86_64-linux-gnu.2.31"
+        "linux-arm64" => "aarch64-linux-gnu.2.31"
+        _ => fail hem.shell.stop("no way to link for $name")
+    }]
+    for a in given {
+        let foreign = if windows {
+            a.starts_with("-Wl,/") || a.starts_with("-fuse-ld") || a.starts_with("-fms-") || a == "-lmsvcrt" || a == "-lucrt" || a == "-lvcruntime" || a == "-llegacy_stdio_definitions"
+        } else {
+            a.starts_with("-Wl,--push-state") || a.starts_with("-Wl,--pop-state") || a.starts_with("-Wl,-z,")
+        }
+        if foreign || a.starts_with("--target=") { continue }
+        // the same library under the name Zig has it by
+        args.push(if a == "-lsynchronization" { "-lapi-ms-win-core-synch-l1-2-0" } else { a.clone() })
+    }
+    let last = if windows { ["-s", "-Wl,--subsystem,windows", "-Wl,--stack,8388608"] } else { ["-Wl,-rpath,$$ORIGIN", "-Wl,-z,relro", "-Wl,-z,now"] }
+    for a in last { args.push(a.clone()) }
+    hem.shell.hand_over("zig", args)?
+}
+
+/// A Mac app with everything inside it, signed to run but not by anyone.
+priv fn app(s: System, dir: str, version: str) needs { std.sys.Process, std.sys.Fs } fails { hem.shell.Stop } {
+    let at = "$dir/Hemorrhage.app/Contents"
+    for d in ["MacOS", "Resources", "Frameworks"] { hem.shell.folder("$at/$d")? }
+    hem.shell.copy(exe(s), "$at/MacOS/hemorrhage")?
+    shaders("$at/Resources/shaders", "msl")?
+    let frame = "$at/Frameworks/SDL3.framework"
+    hem.shell.run("ditto", ["--norsrc", "--noextattr", "$SDL/macos/SDL3.framework", frame.clone()])?
+    clear("$frame/Headers")?
+    clear("$frame/Versions/A/Headers")?
+    hem.shell.write("$at/Info.plist", """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleName</key><string>Hemorrhage</string>
+        <key>CFBundleExecutable</key><string>hemorrhage</string>
+        <key>CFBundleIdentifier</key><string>io.github.dst0rtr.hemorrhage</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>CFBundleVersion</key><string>$version</string>
+        <key>CFBundleShortVersionString</key><string>$version</string>
+        <key>LSMinimumSystemVersion</key><string>15.0</string>
+        <key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>
+        <key>NSHighResolutionCapable</key><true/>
+        </dict></plist>
+        """)?
+    hem.shell.run("install_name_tool", ["-add_rpath", "@executable_path/../Frameworks", "$at/MacOS/hemorrhage"])?
+    for part in [frame, "$dir/Hemorrhage.app"] { hem.shell.run("codesign", ["--force", "--sign", "-", part.clone()])? }
+    let needs_ = hem.shell.run("otool", ["-L", "$at/MacOS/hemorrhage"])?
+    for l in needs_.lines() {
+        if l.starts_with("\t") && !l.contains("@rpath/SDL3.framework") && !l.contains("/usr/lib/") { fail hem.shell.stop("the app still needs${l}") }
+    }
+}
+
+priv fn loose(s: System, dir: str) needs { std.sys.Fs } fails { hem.shell.Stop } {
+    if s == .Windows {
+        hem.shell.copy(exe(s), "$dir/Hemorrhage.exe")?
+        hem.shell.copy("$SDL/windows/SDL3.dll", "$dir/SDL3.dll")?
+    } else {
+        hem.shell.copy(exe(s), "$dir/hemorrhage")?
+        hem.shell.copy("$SDL/${s.name()}/libSDL3.so.0", "$dir/libSDL3.so.0")?
+    }
+    shaders("$dir/shaders", "spv")?
+}
+
+/// The shaders this system can read, and their binding counts.
+priv fn shaders(to: str, kind: str) needs { std.sys.Fs } fails { hem.shell.Stop } {
+    hem.shell.folder(to)?
+    for n in hem.shell.names("shaders")? { if n.ends_with(".$kind") || n.ends_with(".txt") { hem.shell.copy("shaders/$n", "$to/$n")? } }
+}
+
+/// Licenses for everything inside, and a word on how to start it.
+priv fn notices(s: System, dir: str, version: str, commit: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { hem.shell.Stop } {
+    hem.shell.copy("LICENSE", "$dir/LICENSE.txt")?
+    let to = "$dir/licenses"
+    hem.shell.folder(to)?
+    hem.shell.copy("$SDL/LICENSE.txt", "$to/SDL3.txt")?
+    let blood = "${std.sys.Env.var("HOME") ?? ""}/.blood/default"
+    hem.shell.copy("$blood/LICENSE", "$to/Blood.txt")?
+    hem.shell.copy("$blood/THIRD-PARTY-NOTICES.md", "$to/Blood-third-party.md")?
+    hem.shell.copy("$blood/UNICODE-LICENSE.txt", "$to/Unicode.txt")?
+    if !s.mac() {
+        let zig = between(hem.shell.run("zig", ["env"])?, "lib_dir = \"", "\"")?
+        let above = try { std.path.parent(std.path.parent(zig)?)? } catch { _ => fail hem.shell.stop("cannot find Zig's license") }
+        hem.shell.copy("$above/LICENSE", "$to/Zig.txt")?
+        if s == .Windows { hem.shell.copy("$zig/libc/mingw/COPYING", "$to/mingw-w64.txt")? }
+    }
+    let how = match s {
+        .MacArm | .MacIntel => "Needs macOS 15 or newer. The app isn't notarized, so macOS will refuse it the first time.\nOpen it once, dismiss the warning, then go to System Settings > Privacy & Security and\nchoose Open Anyway."
+        .Windows => "Unzip the whole folder and run Hemorrhage.exe. Keep it next to SDL3.dll and shaders.\nNeeds 64-bit Windows 10 or 11 and a graphics card with Vulkan."
+        _ => "Unpack the whole folder and run ./hemorrhage. Keep it next to libSDL3.so.0 and shaders.\nNeeds glibc 2.31 or newer and a graphics card with Vulkan."
+    }
+    let tested = if s == .MacArm { "" } else if s.mac() { "\nOnly the Apple Silicon version gets played. This one is built for Intel Macs and is untested on one.\n" } else { "\nOnly the macOS version gets played. This one is untested: it may bleed in ways we didn't intend.\n" }
+    hem.shell.write("$dir/README.txt", "HEMORRHAGE v$version for ${s.name()}\n\n$how\n$tested\nMove with WASD, strike with the left mouse button, Escape pauses.\nEverything else: https://github.com/Dst0rtr/hemorrhage\n\nBuilt from commit $commit\n")?
+}
+
+/// Refuses to pack anything that names this computer's user or folders.
+priv fn nothing_private(dir: str) needs { std.sys.Process, std.sys.Env } fails { hem.shell.Stop } {
+    let user = std.sys.Env.var("USER") ?? ""
+    if user.len() < 3 { fail hem.shell.stop("cannot tell whose computer this is, so cannot check for private paths") }
+    for word in [user, "/Users/", "/private/tmp/"] {
+        let o = try { std.sys.Process.run_status(hem.shell.command("grep", ["-r", "-l", "-a", "-i", "-F", word.clone(), dir.clone()]))? } catch { _ => fail hem.shell.stop("grep could not be started") }
+        if !o.stdout.is_empty() { fail hem.shell.stop("found \"$word\" in ${o.stdout}") }
+    }
+}
+
+priv fn pack(s: System, name: str) -> str needs { std.sys.Process } fails { hem.shell.Stop } {
+    if s.mac() || s == .Windows {
+        // -y keeps the framework's links as links, -X leaves this computer's owner out of it
+        inside(["zip", "-q", "-r", "-y", "-X", "$name.zip", name.clone()])?
+        return "$name.zip"
+    }
+    inside(["tar", "--no-xattrs", "--no-mac-metadata", "--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-czf", "$name.tar.gz", name.clone()])?
+    "$name.tar.gz"
+}
+priv fn inside(words: Vec<str>) needs { std.sys.Process } fails { hem.shell.Stop } {
+    let c = hem.shell.command(words[0], words[1..words.len()])
+    std.sys.in_dir(mut c, OUT)
+    let o = try { std.sys.Process.run_status(c)? } catch { _ => fail hem.shell.stop("${words[0]} could not be started") }
+    if !hem.shell.ended_well(o) { fail hem.shell.stop("${words[0]}: ${o.stderr}") }
+}
+
+priv fn clear(path: str) needs { std.sys.Fs } fails { hem.shell.Stop } {
+    let link_ = try { std.sys.Fs.read_link(path)?; true } catch { _ => false }
+    if !link_ && !hem.shell.there(path) { return }
+    try { if link_ { std.sys.Fs.remove(path)? } else { std.sys.Fs.remove_tree(path)? } } catch { _ => fail hem.shell.stop("cannot clear $path") }
+}
+priv fn between(text: str, a: str, b: str) -> str fails { hem.shell.Stop } {
+    try {
+        let i = std.text.find(text, a)? + a.len()
+        text[i..std.text.find_from(text, b, i)?].clone()
+    } catch { _ => fail hem.shell.stop("cannot find $a") }
+}
+priv fn hex(b: [u8]) -> str {
+    let d = "0123456789abcdef"
+    let s = ""
+    for v in b {
+        let i = v.to_u64()
+        s.push(d[(i / 16)..(i / 16 + 1)])
+        s.push(d[(i % 16)..(i % 16 + 1)])
+    }
+    s
+}

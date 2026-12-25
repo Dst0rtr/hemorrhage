@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.spv binary
+*.png binary
+*.jpg binary
+
+# made from src/render/shaders by tools/shaders.blood
+shaders/*.spv linguist-generated
+shaders/*.msl linguist-generated
+shaders/*.txt linguist-generated
+
+# the hand-written shaders
+src/render/shaders/* linguist-language=GLSL

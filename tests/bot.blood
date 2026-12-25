@@ -1,0 +1,86 @@
+/// Can the yard be beaten with ordinary inputs at human speed, and how hard is it?
+namespace hem.tests
+
+/// Plays the yard and reports (cleared, deaths, seconds, blows taken).
+priv fn trial(seed: u64, care: f32, night: u32) -> (bool, u32, f32, u64) {
+    let w = hem.sim.World.new(move hem.sim.yard())
+    w.night = night
+    w.muster()
+    let b = hem.sim.Bot.new(seed)
+    b.care = care
+    let blows: u64 = 0
+    while !w.cleared && w.time < 150.0 {
+        let i = b.think(w)
+        w.step(i)
+        for e in w.events { if e.kind == .Hurt || e.kind == .HurtHeavy || e.kind == .Die { blows += 1 } }
+    }
+    (w.cleared, w.deaths, w.time, blows)
+}
+
+priv fn table(name: str, care: f32, night: u32) -> (u64, u64) {
+    let wins: u64 = 0
+    let deaths: u32 = 0
+    let blows: u64 = 0
+    let secs: f32 = 0.0
+    for seed in 1..13u64 {
+        let (ok, d, t, h) = trial(seed, care, night)
+        if ok && d == 0 { wins += 1 }
+        deaths += d
+        blows += h
+        secs += t
+    }
+    let _ = dbg("$name night $night: $wins/12 without dying, $deaths deaths, $blows blows taken, ${secs / 12.0}s average")
+    (wins, blows)
+}
+
+test "careful play wins, and mindless mashing pays for it" {
+    let (wins, hurt) = table("careful", 0.85, 0)
+    let (_, battered) = table("masher", 0.0, 0)
+    assert wins >= 9
+    assert battered >= hurt * 2
+}
+test "the second night is harder, and still fair" {
+    let (wins, _) = table("careful", 0.85, 1)
+    assert wins >= 5
+}
+
+/// Walks at the nearest foe pressing one button over and over: no lock, dodge, pistol or vial.
+/// Returns (kills before dying or clearing, health left).
+priv fn drone(seed: u64, button: u32, form: u32) -> (u32, f32) {
+    let w = hem.sim.World.new(move hem.sim.yard())
+    w.p.form = form
+    w.rng += seed * 104729
+    let i: u64 = 0
+    while !w.cleared && w.deaths == 0 && w.p.state != .Dead && w.time < 120.0 {
+        let near: f32 = 1000.0
+        let to: f32 = w.cam.yaw
+        for f in w.foes {
+            let d = hem.sim.flat(f.pos.sub(w.p.pos))
+            if f.state != .Dead && d.length() < near {
+                near = d.length()
+                to = hem.sim.yaw_of(d)
+            }
+        }
+        let inp = hem.sim.Input { lx: -std.f32.max(-0.05, std.f32.min(0.05, hem.sim.wrap(to - w.cam.yaw) * 0.12)), my: if near > 1.8 { 1.0 } else { 0.0 } }
+        if near < 3.6 && i % 24 < 6 { inp.held = button }
+        w.step(inp)
+        i += 1
+    }
+    (w.kills, w.p.hp)
+}
+
+test "one button alone does not clear the yard" {
+    let worst: u64 = 0
+    for (name, button, form) in [("strike", hem.sim.B_LIGHT, 0u32), ("long sweep", hem.sim.B_HEAVY, 1u32)] {
+        let cleared: u64 = 0
+        let kills: u32 = 0
+        for seed in 1..13u64 {
+            let (k, _) = drone(seed, button, form)
+            kills += k
+            if k == 6 { cleared += 1 }
+        }
+        let _ = dbg("only $name: $cleared/12 cleared, ${kills.to_f32() / 12.0} kills on average")
+        worst = std.num.max(worst, cleared)
+    }
+    assert worst <= 4
+}

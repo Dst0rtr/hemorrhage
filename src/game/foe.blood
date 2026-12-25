@@ -1,0 +1,312 @@
+/// The villager's mind: notice, close in, circle, take a turn to attack, back off.
+namespace hem.sim
+
+/// How many may swing at once, and how long they circle first, on this night.
+priv fn World.attackers(w: World) -> u64 { 2 + std.num.min(w.night, 2).to_u64() }
+priv fn World.patience(w: World) -> f32 { 1.0 / (1.0 + 0.35 * w.night.to_f32()) }
+const PARRIED_T: f32 = 2.8
+
+pub fn World.hurt_foe(mut w: World, i: u64, dmg: f32, poise: f32, dir: math.Vec3, push: f32) {
+    let f = w.foes[i]
+    if f.state == .Dead { return }
+    f.hp -= dmg
+    f.bar_t = 4.0
+    f.flash = 1.0
+    f.poise -= poise
+    f.poise_wait = 2.5
+    f.push = dir.scale(1.1 + push * 1.3)
+    if f.hp <= 0.0 {
+        f.hp = 0.0
+        f.state = .Dead
+        f.t = 0.0
+        f.token = false
+        f.push = dir.scale(2.0 + push)
+        w.kills += 1
+        w.foes[i] = f
+        w.emit(.FoeDie, f.pos.add(math.Vec3.new(0.0, 1.1, 0.0)), dir, 1.0)
+        w.rouse(i, 8.5)
+        return
+    }
+    // mid-attack it takes real weight to stop one; otherwise anything makes it reel
+    let m = foe_move(f.move_id)
+    let shrug = f.state == .Attack && f.t < m.wind + m.act && f.poise > 0.0
+    if shrug && poise > 10.0 { w.emit(.Shrug, f.pos.add(math.Vec3.new(0.0, 1.3, 0.0)), dir, 1.0) }
+    // light blows alone won't hold it: the second in a row makes it swing back through the pain.
+    // Dodge or parry the answer, or break it with something heavier
+    if !shrug && w.tokens() <= w.attackers() && poise > 10.0 && poise < 40.0 && f.reels >= 1 && f.state == .Stagger {
+        f.reels = 0
+        f.poise = 60.0
+        f.state = .Attack
+        f.move_id = 2
+        f.t = 0.0
+        f.struck = false
+        f.token = true
+        w.foes[i] = f
+        w.emit(.FoeWind, f.pos.add(math.Vec3.new(0.0, 1.5, 0.0)), dir, 1.0)
+        return
+    }
+    if !shrug && poise > 10.0 {
+        f.reels += 1
+        f.state = .Stagger
+        f.t = 0.0
+        f.token = false
+        f.side = -f.side
+        if f.reels == 1 { w.rouse(i, 8.5) }
+        if f.poise <= 0.0 { f.poise = 42.0 }
+    } else if f.state == .Idle {
+        f.state = .Alert
+        f.t = 0.2
+    }
+    w.foes[i] = f
+}
+
+priv fn World.tokens(w: World) -> u64 {
+    let n: u64 = 0
+    for f in w.foes { if f.token { n += 1 } }
+    n
+}
+
+/// One villager's growl wakes the others near it, each a beat later.
+pub fn World.rouse(mut w: World, i: u64, far: f32) {
+    for j in 0..w.foes.len() {
+        if j == i || w.foes[j].state != .Idle || w.foes[j].pos.sub(w.foes[i].pos).length() > far { continue }
+        w.foes[j].state = .Alert
+        w.foes[j].t = -0.25 - 0.5 * w.rand()
+    }
+}
+
+priv fn World.foe_attack(mut w: World, i: u64, id: u64) {
+    w.foes[i].state = .Attack
+    w.foes[i].t = 0.0
+    w.foes[i].move_id = id
+    w.foes[i].struck = false
+    w.foes[i].token = true
+    let f = w.foes[i]
+    w.emit(.FoeWind, f.pos.add(math.Vec3.new(0.0, 1.5, 0.0)), fwd(f.yaw), foe_move(id).dmg / 30.0)
+}
+
+/// A great sweep is slow enough to see coming: someone on their feet may hop clear of it.
+/// Catch them swinging, reeling or recovering instead.
+priv fn World.spots_sweep(mut w: World, dist: f32) -> bool {
+    let t = w.p.t
+    w.p.state == .Attack && w.p.move_id == M_LONG_HEAVY && t >= 0.28 && t - DT < 0.28 && dist < 4.6 && w.rand() < 0.55
+}
+
+pub fn World.step_foe(mut w: World, i: u64) {
+    w.foes[i].t += DT
+    let f = w.foes[i]
+    f.flash = std.f32.max(0.0, f.flash - DT * 6.0)
+    f.bar_t -= DT
+    f.hp_shown = if f.bar_t < 3.4 { ease_to(f.hp_shown, f.hp, 7.0) } else { f.hp_shown }
+    f.poise_wait -= DT
+    if f.poise_wait <= 0.0 {
+        f.poise = 42.0
+        f.reels = 0
+    }
+    f.push = f.push.scale(0.94)
+    let alive = w.p.state != .Dead
+    let d = flat(w.p.pos.sub(f.pos))
+    let dist = d.length()
+    let face = if dist > 0.01 { yaw_of(d) } else { f.yaw }
+    let want = math.Vec3.ZERO
+    let next = f.state
+    let t0 = f.t
+    let eye = math.Vec3.new(0.0, 1.5, 0.0)
+    match f.state {
+        .Idle => {
+            let back = flat(f.home.sub(f.pos))
+            if back.length() > 0.6 {
+                want = back.normalize_or_zero().scale(1.6)
+                f.yaw = turn_toward(f.yaw, yaw_of(back), 4.0 * DT)
+            } else {
+                f.yaw = turn_toward(f.yaw, f.home_yaw, 2.0 * DT)
+            }
+            let ahead = wrap(face - f.yaw).abs() < 1.5
+            // walk up behind one and it won't know; run and it will
+            let heard: f32 = if w.p.vel.length() > 4.6 { 6.0 } else { 1.2 }
+            if alive && (dist < 10.5 && ahead || dist < heard) && w.level.sees(f.pos.add(eye), w.p.pos.add(eye)) {
+                next = .Alert
+                w.emit(.FoeAlert, f.pos.add(eye), fwd(f.yaw), 1.0)
+                w.rouse(i, 8.5)
+            }
+        }
+        .Alert => {
+            f.yaw = turn_toward(f.yaw, face, 6.0 * DT)
+            if f.t > 0.62 { next = .Chase }
+        }
+        .Chase => {
+            f.yaw = turn_toward(f.yaw, face, 7.0 * DT)
+            want = d.normalize_or_zero().scale(if dist > 7.0 { 4.4 } else { 3.1 })
+            if !alive || dist > 24.0 {
+                next = .Idle
+            } else if dist < 2.9 {
+                next = .Circle
+                if w.tokens() < w.attackers() && w.rand() < 0.65 + 0.15 * w.night.to_f32() {
+                    next = .Attack
+                    f.move_id = if w.rand() < 0.35 { 0 } else { 1 }
+                }
+                f.wait = (0.05 + 0.40 * w.rand()) * w.patience()
+            } else if dist > 4.2 && dist < 5.6 && f.t > 0.8 && w.tokens() < w.attackers() && w.rand() < 0.02 * (1.0 + w.night.to_f32()) && w.level.sees(f.pos.add(eye), w.p.pos.add(eye)) {
+                next = .Attack
+                f.move_id = 3
+            }
+        }
+        .Circle => {
+            f.yaw = turn_toward(f.yaw, face, 7.0 * DT)
+            let out = std.f32.max(-1.0, std.f32.min(1.0, dist - 2.6))
+            want = right(face).scale(f.side * 1.25).add(fwd(face).scale(out * 1.9))
+            f.wait -= DT
+            if !alive || dist > 4.6 {
+                next = .Chase
+            } else if f.wait <= 0.0 {
+                if w.p.state != .Down && w.tokens() < w.attackers() && dist < 3.4 {
+                    next = .Attack
+                    f.move_id = if w.rand() < 0.45 { 0 } else { 1 }
+                } else {
+                    f.wait = 0.25
+                    if w.rand() < 0.3 { f.side = -f.side }
+                }
+            }
+        }
+        .Attack => {
+            let m = foe_move(f.move_id)
+            if f.t < m.track { f.yaw = turn_toward(f.yaw, face, 5.5 * DT) }
+            let go = m.wind - 0.12
+            if f.t >= go && f.t < m.wind + m.act && dist > 0.95 { want = fwd(f.yaw).scale(m.lunge / (m.act + 0.12)) }
+            // the glint leads the window by about a trigger pull, so answering it on sight works
+            let cue = m.parry - 0.14
+            if t0 >= cue && t0 - DT < cue { w.emit_foe(.Glint, f.pos.add(math.Vec3.new(0.0, 1.6, 0.0)), fwd(f.yaw), i) }
+            if t0 >= go && t0 - DT < go { w.emit(.FoeSwing, f.pos.add(eye), fwd(f.yaw), 1.0) }
+            if f.t >= m.wind + 0.04 && f.t < m.wind + m.act + 0.02 && !f.struck && dist < m.reach + 0.2 && (dist < 0.7 || wrap(face - f.yaw).abs() < m.arc * 0.5 + 0.15) {
+                if w.p.iframes <= 0.0 && w.level.sees(f.pos.add(eye), w.p.pos.add(eye)) {
+                    f.struck = true
+                    let _ = w.hurt_player(m.dmg, fwd(f.yaw), m.push, m.heavy)
+                }
+            }
+            if f.move_id == 1 && f.t > m.chain - 0.02 {
+                f.move_id = 2
+                f.t = 0.0
+                f.struck = false
+            } else if f.t >= m.total() {
+                next = .Retreat
+                f.wait = (0.35 + 0.5 * w.rand()) * w.patience()
+                f.token = false
+            }
+        }
+        .Retreat => {
+            f.yaw = turn_toward(f.yaw, face, 6.0 * DT)
+            want = fwd(face).scale(if dist < 3.6 { -1.7 } else { 0.0 }).add(right(face).scale(f.side * 0.8))
+            f.wait -= DT
+            if f.wait <= 0.0 {
+                next = .Circle
+                f.wait = (0.15 + 0.6 * w.rand()) * w.patience()
+            }
+        }
+        .Stagger => {
+            if f.t > 0.56 {
+                next = .Circle
+                f.wait = 0.05 + 0.35 * w.rand()
+            }
+        }
+        .Parried => {
+            if f.t > PARRIED_T {
+                next = .Retreat
+                f.wait = 0.4
+            }
+        }
+        .Gored => {
+            // if the hunter lets go early, it lives
+            if f.t > 1.6 { next = .Stagger }
+        }
+        .Dead => {}
+    }
+    if (f.state == .Chase || f.state == .Circle || f.state == .Retreat) && next != .Attack && w.spots_sweep(dist) {
+        f.push = d.normalize_or_zero().scale(-15.0)
+        next = .Circle
+        f.wait = 0.30
+        f.t = 0.0
+        w.emit(.Dodge, f.pos, math.Vec3.ZERO, 0.6)
+    }
+    let rate: f32 = if f.state == .Attack { 0.5 } else { 0.09 }
+    f.vel = f.vel.lerp(want, rate)
+    let total = f.vel.add(f.push)
+    if f.state != .Gored && !(f.state == .Dead && f.t > 1.2) {
+        let q = w.level.push_out(f.pos.add(total.scale(DT)), F_RADIUS)
+        match w.level.ground(q.x, q.z, f.pos.y) {
+            .Some(g) => { f.pos = math.Vec3.new(q.x, ease_to(f.pos.y, g, 20.0), q.z) }
+            .None => {}
+        }
+    }
+    f.gait += hem.pose.gait_rate(f.vel.length()) * DT
+    if next != f.state {
+        f.state = next
+        f.t = 0.0
+    }
+    // `hurt_player` never touches foes, so writing the copy back loses nothing
+    w.foes[i] = f
+    if next == .Attack && f.t == 0.0 && !f.token { w.foe_attack(i, f.move_id) }
+}
+
+/// Keeps bodies from standing in each other.
+pub fn World.separate(mut w: World) {
+    let n = w.foes.len()
+    for i in 0..n {
+        let a = w.foes[i]
+        if a.state == .Dead || a.state == .Gored { continue }
+        for j in (i + 1)..n {
+            let b = w.foes[j]
+            if b.state == .Dead || b.state == .Gored { continue }
+            let d = flat(b.pos.sub(a.pos))
+            let gap = d.length()
+            // circling foes keep a wider berth, so each one can be read on its own
+            let room: f32 = if a.state == .Attack || b.state == .Attack { 0.85 } else { 1.7 }
+            if gap < room && gap > 0.001 {
+                let push = d.scale((room - gap) / gap * 0.06)
+                a.pos = w.level.push_out(a.pos.sub(push), F_RADIUS)
+                w.foes[j].pos = w.level.push_out(b.pos.add(push), F_RADIUS)
+            }
+        }
+        w.foes[i].pos = a.pos
+        let d = flat(a.pos.sub(w.p.pos))
+        let gap = d.length()
+        if gap < 0.74 && gap > 0.001 && w.p.state != .Dodge && w.p.state != .Dead {
+            let push = d.scale((0.74 - gap) / gap)
+            w.foes[i].pos = w.level.push_out(a.pos.add(push.scale(0.3)), F_RADIUS)
+            w.p.pos = w.level.push_out(w.p.pos.sub(push.scale(0.2)), P_RADIUS)
+        }
+    }
+}
+
+pub fn World.pose_foe(mut w: World, i: u64) {
+    let f = w.foes[i]
+    let vr = f.vel.dot(right(f.yaw))
+    let vf = f.vel.dot(fwd(f.yaw))
+    let base = hem.pose.stoop()
+    let sway = std.f32.sin(w.time * 1.6 + i.to_f32() * 2.1)
+    base.v[hem.pose.C_ROLL] += 0.05 * sway
+    base.v[hem.pose.H_YAW] += 0.18 * std.f32.sin(w.time * 0.7 + i.to_f32())
+    let key = match f.state {
+        .Idle | .Chase | .Circle | .Retreat => base.locomote(f.gait, vr, vf, 0.5)
+        .Alert => hem.pose.foe_howl(f.t)
+        .Attack => {
+            let m = foe_move(f.move_id)
+            let (a, b) = hem.pose.foe_keys(f.move_id)
+            hem.pose.swing(a, b, hem.pose.stoop(), f.anim.from, f.t, m.wind, m.act, m.rec)
+        }
+        .Stagger => hem.pose.foe_stagger(f.t, f.side)
+        .Parried => hem.pose.foe_parried(f.t)
+        .Gored => hem.pose.foe_gored(f.t)
+        .Dead => hem.pose.foe_die(f.t, f.side)
+    }
+    let tag = match f.state {
+        .Idle | .Chase | .Circle | .Retreat => 0
+        .Alert => 1
+        .Attack => 100 + f.move_id
+        // alternating sides restart the reel on every hit
+        .Stagger => if f.side > 0.0 { 2 } else { 3 }
+        .Parried => 4
+        .Gored => 5
+        .Dead => 6
+    }
+    w.foes[i].anim.drive(key, tag, if tag == 0 { 0.18 } else { 0.06 }, DT)
+}

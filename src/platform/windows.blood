@@ -1,0 +1,6 @@
+/// What a Windows build needs that Microsoft's C runtime would otherwise bring.
+namespace hem.win
+
+/// Compiled code that uses floats asks for this name, to say so. Nothing ever calls it.
+@target(os: "windows")
+@export("_fltused") pub fn floats_used() {}

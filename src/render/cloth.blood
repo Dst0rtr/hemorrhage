@@ -1,0 +1,277 @@
+/// The hunter's coat tails and scarf: sheets of points on threads, swung by the body under them.
+/// Purely for show, so it follows the simulation and never feeds back into it.
+namespace hem.cloth
+
+struct Sheet {
+    cols: u64
+    rows: u64
+    /// Where each point is, was a tick ago, and was shown last.
+    p: Vec<math.Vec3>
+    old: Vec<math.Vec3>
+    shown: Vec<math.Vec3>
+    /// Threads between rows and between columns, by point.
+    down: Vec<f32>
+    across: Vec<f32>
+    /// Columns after this one are not sewn to it below the third row.
+    slit: u64 = 1000
+    hold: f32
+    r: f32
+    g: f32
+    b: f32
+    mat: f32 = 6.0
+    /// Narrows to nothing at the end.
+    point: bool = false
+}
+
+/// How a coat hangs: how far down, how it flares, and how wide it stands open in front.
+@derive(Copy)
+struct Cut { len: f32 = 0.72, flare: f32 = 0.62, back: f32 = 0.34, gap: f32 = 0.36, w: f32 = 0.174, d: f32 = 0.148, rag: f32 = 0.035 }
+/// Where a ribbon is sewn on and how it falls.
+@derive(Copy)
+struct Tie { bone: u64, at: math.Vec3, wide: f32, grow: f32, back: f32, drop: f32, light: f32 }
+
+pub struct Wear { hero: u32, cut: Cut, ties: Vec<Tie>, coat: Sheet, scarf: Vec<Sheet>, fresh: bool = true, at: math.Vec3 }
+
+const COAT_N: u64 = 23
+const COAT_M: u64 = 10
+const TAIL_M: u64 = 14
+
+priv fn sheet(cols: u64, rows: u64, hold: f32, r: f32, g: f32, b: f32) -> Sheet {
+    let n = cols * rows
+    Sheet { cols, rows, p: Vec.filled(n, math.Vec3.ZERO), old: Vec.filled(n, math.Vec3.ZERO), shown: Vec.filled(n, math.Vec3.ZERO), down: Vec.filled(n, 0.0), across: Vec.filled(n, 0.0), hold, r, g, b }
+}
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+/// What the lead numbered `hero` wears.
+pub fn new(hero: u32) -> Wear {
+    let (cut, c, ties, tint, hair): (Cut, hem.draw.Col, Vec<Tie>, hem.draw.Col, bool) = match hero {
+        0 => (Cut {}, hem.draw.rgb(0.050, 0.054, 0.074), [
+            Tie { bone: hem.pose.CHEST, at: v(0.045, 0.262, -0.120), wide: 0.055, grow: 0.018, back: 0.036, drop: 0.054, light: 1.7 },
+            Tie { bone: hem.pose.CHEST, at: v(-0.045, 0.262, -0.120), wide: 0.055, grow: 0.018, back: 0.036, drop: 0.062, light: 2.1 }
+        ], hem.draw.rgb(0.46, 0.012, 0.022), false)
+        // Vesper: swallowtails and a long sash
+        1 => (Cut { len: 0.98, flare: 0.75, back: 0.55, gap: 1.25, w: 0.142, d: 0.118, rag: 0.0 }, hem.draw.rgb(0.74, 0.72, 0.70), [
+            Tie { bone: hem.pose.PELVIS, at: v(0.050, 0.120, -0.118), wide: 0.040, grow: 0.030, back: 0.040, drop: 0.050, light: 2.0 },
+            Tie { bone: hem.pose.PELVIS, at: v(-0.010, 0.120, -0.122), wide: 0.040, grow: 0.030, back: 0.044, drop: 0.044, light: 2.5 }
+        ], hem.draw.rgb(0.52, 0.012, 0.030), false)
+        // Rook: a torn half-skirt, and the tail of red hair
+        2 => (Cut { len: 0.60, flare: 0.85, back: 0.50, gap: 0.95, w: 0.144, d: 0.120, rag: 0.16 }, hem.draw.rgb(0.030, 0.026, 0.034), [
+            Tie { bone: hem.pose.HEAD, at: v(0.000, 0.268, -0.130), wide: 0.022, grow: 0.045, back: 0.036, drop: 0.052, light: 1.5 },
+            Tie { bone: hem.pose.HEAD, at: v(0.020, 0.262, -0.128), wide: 0.018, grow: 0.030, back: 0.044, drop: 0.046, light: 1.9 },
+            Tie { bone: hem.pose.HEAD, at: v(-0.020, 0.262, -0.128), wide: 0.018, grow: 0.030, back: 0.030, drop: 0.058, light: 2.3 }
+        ], hem.draw.rgb(0.46, 0.014, 0.034), true)
+        // Cantor: skirts to the ankle, and a chorister's stole
+        _ => (Cut { len: 0.90, flare: 1.05, back: 0.10, gap: 0.20, w: 0.142, d: 0.122, rag: 0.02 }, hem.draw.rgb(0.060, 0.048, 0.150), [
+            Tie { bone: hem.pose.CHEST, at: v(0.070, 0.235, -0.105), wide: 0.034, grow: 0.024, back: 0.034, drop: 0.056, light: 1.6 },
+            Tie { bone: hem.pose.CHEST, at: v(-0.070, 0.235, -0.105), wide: 0.034, grow: 0.024, back: 0.034, drop: 0.056, light: 2.0 }
+        ], hem.draw.rgb(0.66, 0.045, 0.26), false)
+    }
+    let w = Wear { hero, cut, ties: [], coat: sheet(COAT_N, COAT_M, 0.10, c.r, c.g, c.b), scarf: [], at: math.Vec3.ZERO }
+    w.coat.slit = COAT_N / 2
+    for t in ties {
+        w.ties.push(t)
+        let s = sheet(3, TAIL_M, 0.0, tint.r, tint.g, tint.b)
+        if hair { s.mat = hem.heroes.HAIR }
+        // hair ends in a point, ribbon does not
+        s.point = hair
+        w.scarf.push(s)
+    }
+    w
+}
+
+/// The shape the coat would like to hang in, from the hips.
+priv fn coat_rest(b: hem.pose.Bone, k: Cut, i: u64, j: u64) -> math.Vec3 {
+    let u = i.to_f32() / (COAT_N - 1).to_f32()
+    let a = k.gap + u * (2.0 * std.f32.PI - 2.0 * k.gap)
+    let v = j.to_f32() / (COAT_M - 1).to_f32()
+    let back = 0.5 - 0.5 * std.f32.cos(a)
+    let out = 1.0 + v * (k.flare + k.back * back)
+    let drop = k.len * v * (0.90 + 0.10 * back + k.rag * std.f32.sin(i.to_f32() * 2.3))
+    b.o.add(b.x.scale(std.f32.sin(a) * k.w * out)).add(b.z.scale(std.f32.cos(a) * k.d * out)).add(b.y.scale(0.062)).sub(math.Vec3.new(0.0, drop, 0.0))
+}
+priv fn tail_rest(c: hem.pose.Bone, k: Tie, i: u64, j: u64) -> math.Vec3 {
+    let wide = k.wide + k.grow * j.to_f32() / TAIL_M.to_f32()
+    let n = j.to_f32()
+    c.o.add(c.y.scale(k.at.y - n * k.drop)).add(c.z.scale(k.at.z - n * k.back)).add(c.x.scale(k.at.x + (i.to_f32() - 1.0) * wide))
+}
+
+priv fn Sheet.settle(mut s: Sheet) {
+    for j in 0..s.rows {
+        for i in 0..s.cols {
+            let n = j * s.cols + i
+            if j > 0 { s.down[n] = s.p[n].sub(s.p[n - s.cols]).length() }
+            if i > 0 { s.across[n] = s.p[n].sub(s.p[n - 1]).length() }
+            s.old[n] = s.p[n]
+            s.shown[n] = s.p[n]
+        }
+    }
+}
+
+/// Out of a limb running from `a` to `b`.
+priv fn clear_of(p: math.Vec3, a: math.Vec3, b: math.Vec3, r: f32) -> math.Vec3 {
+    let ab = b.sub(a)
+    let h = std.f32.max(0.0, std.f32.min(1.0, p.sub(a).dot(ab) / std.f32.max(0.0001, ab.length_sq())))
+    let d = p.sub(a.add(ab.scale(h)))
+    let n = d.length()
+    if n >= r || n < 0.0001 { p } else { p.add(d.scale((r - n) / n)) }
+}
+
+pub fn Wear.step(mut w: Wear, body: hem.draw.Body, time: f32) {
+    let k = body.bones()
+    let pel = k[hem.pose.PELVIS]
+    let che = k[hem.pose.CHEST]
+    let jump = body.pos.sub(w.at).length() > 1.0
+    // moving through still air is wind too
+    let rush = body.pos.sub(w.at).scale(-1.0 / hem.sim.DT)
+    w.at = body.pos
+    if w.fresh || jump {
+        for j in 0..COAT_M { for i in 0..COAT_N { w.coat.p[j * COAT_N + i] = coat_rest(pel, w.cut, i, j) } }
+        for q in 0..w.ties.len() { for j in 0..TAIL_M { for i in 0..3u64 { w.scarf[q].p[j * 3 + i] = tail_rest(k[w.ties[q].bone], w.ties[q], i, j) } } }
+        w.coat.settle()
+        for q in 0..w.scarf.len() { w.scarf[q].settle() }
+        w.fresh = false
+        return
+    }
+    let gust = std.f32.sin(time * 1.3) * 0.5 + std.f32.sin(time * 2.9 + 1.0) * 0.3
+    let wind = math.Vec3.new(1.1 + gust, 0.0, -0.8 + 0.5 * gust)
+    let floor = body.pos.y + 0.03
+    w.coat.swing(wind.scale(0.55).add(rush.scale(2.4)), time, 0.978)
+    for j in 0..COAT_M {
+        for i in 0..COAT_N {
+            let n = j * COAT_N + i
+            let r = coat_rest(pel, w.cut, i, j)
+            let v = j.to_f32() / (COAT_M - 1).to_f32()
+            w.coat.p[n] = if j < 2 { r } else { w.coat.p[n].lerp(r, w.coat.hold * (1.0 - v) * (1.0 - v) + 0.006) }
+        }
+    }
+    for _ in 0..6u64 {
+        w.coat.tighten()
+        for n in (COAT_N * 2)..w.coat.p.len() {
+            let p = w.coat.p[n]
+            for (a, b) in [(hem.pose.THIGH_R, hem.pose.SHIN_R), (hem.pose.THIGH_L, hem.pose.SHIN_L)] {
+                p = clear_of(p, k[a].o, k[b].o, 0.118)
+                p = clear_of(p, k[b].o, k[b + 1].o, 0.100)
+            }
+            p = clear_of(p, k[hem.pose.THIGH_R].o, k[hem.pose.THIGH_L].o, 0.150)
+            w.coat.p[n] = math.Vec3.new(p.x, std.f32.max(p.y, floor), p.z)
+        }
+    }
+    for q in 0..w.ties.len() {
+        let tie = w.ties[q]
+        w.scarf[q].swing(wind.scale(tie.light).add(rush.scale(1.5)), time + q.to_f32() * 1.7, 0.982)
+        for _ in 0..7u64 {
+            for i in 0..3u64 { w.scarf[q].p[i] = tail_rest(k[tie.bone], tie, i, 0) }
+            w.scarf[q].tighten()
+            for n in 3..w.scarf[q].p.len() {
+                let p = clear_of(w.scarf[q].p[n], che.o.add(che.y.scale(-0.05)), che.o.add(che.y.scale(0.18)), if w.hero == 0 { 0.185 } else { 0.150 })
+                if w.hero == 0 { p = clear_of(p, che.o.sub(che.y.scale(0.13)).sub(che.z.scale(0.03)), che.o.add(che.y.scale(0.02)).sub(che.z.scale(0.02)), 0.262) }
+                p = clear_of(p, pel.o.sub(pel.y.scale(0.25)), che.o, if w.hero == 0 { 0.200 } else { 0.150 })
+                w.scarf[q].p[n] = math.Vec3.new(p.x, std.f32.max(p.y, floor), p.z)
+            }
+        }
+    }
+}
+
+priv fn Sheet.swing(mut s: Sheet, wind: math.Vec3, time: f32, keep: f32) {
+    let dt = hem.sim.DT
+    for n in 0..s.p.len() {
+        s.shown[n] = s.p[n]
+        let p = s.p[n]
+        let v = p.sub(s.old[n]).scale(keep)
+        // a hard stop must not fling threads through the floor
+        if v.length() > 0.12 { v = v.normalize_or_zero().scale(0.12) }
+        let row = (n / s.cols).to_f32()
+        let flap = std.f32.sin(time * 6.5 - row * 0.8 + p.x * 3.0)
+        let push = wind.scale(1.0 + 0.55 * flap).add(math.Vec3.new(0.0, -8.5 + 0.8 * flap, 0.0))
+        s.old[n] = p
+        s.p[n] = p.add(v).add(push.scale(dt * dt))
+    }
+}
+
+priv fn Sheet.tighten(mut s: Sheet) {
+    for j in 0..s.rows {
+        for i in 0..s.cols {
+            let n = j * s.cols + i
+            if j > 0 { s.pull(n - s.cols, n, s.down[n], if j == 1 { 1.0 } else { 0.62 }, 1.0) }
+            // cloth bunches freely but will not stretch
+            if i > 0 && !(i == s.slit + 1 && j > 2) { s.pull(n - 1, n, s.across[n], 0.5, if s.cols > 3 { 0.25 } else { 1.0 }) }
+        }
+    }
+}
+/// Draws two points to `len` apart; `share` of the move falls on the second.
+priv fn Sheet.pull(mut s: Sheet, a: u64, b: u64, len: f32, share: f32, squash: f32) {
+    let d = s.p[b].sub(s.p[a])
+    let n = std.f32.max(0.0001, d.length())
+    let e = (n - len) / n
+    if e < 0.0 { e *= squash }
+    s.p[a] = s.p[a].add(d.scale(e * (1.0 - share)))
+    s.p[b] = s.p[b].sub(d.scale(e * share))
+}
+
+/// Appends both sheets as triangles for a frame `t` of the way from the last tick to this one.
+pub fn Wear.draw(w: Wear, t: f32, mut out: Vec<f32>) {
+    w.coat.emit(t, 2, mut out)
+    for s in w.scarf { s.emit(t, 2, mut out) }
+}
+
+priv fn Sheet.at(s: Sheet, t: f32, i: i64, j: i64) -> math.Vec3 {
+    let x = std.num.max(0, std.num.min((s.cols - 1).to_i64(), i)).to_u64()
+    let y = std.num.max(0, std.num.min((s.rows - 1).to_i64(), j)).to_u64()
+    let n = y * s.cols + x
+    s.shown[n].lerp(s.p[n], t)
+}
+priv fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, u: f32) -> math.Vec3 {
+    if u <= 0.0 { return b }
+    // halfway along a Catmull-Rom span
+    b.add(c).scale(0.5625).sub(a.add(d).scale(0.0625))
+}
+
+priv fn Sheet.emit(s: Sheet, t: f32, fine: u64, mut out: Vec<f32>) {
+    let nx = (s.cols - 1) * fine + 1
+    let ny = (s.rows - 1) * fine + 1
+    let p: Vec<math.Vec3> = Vec.with_capacity(nx * ny)
+    for y in 0..ny {
+        for x in 0..nx {
+            let i = (x / fine).to_i64()
+            let j = (y / fine).to_i64()
+            let u = (x % fine).to_f32() / fine.to_f32()
+            let v = (y % fine).to_f32() / fine.to_f32()
+            let r: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+            for q in 0..4u64 {
+                let k = j + q.to_i64() - 1
+                r[q] = curve(s.at(t, i - 1, k), s.at(t, i, k), s.at(t, i + 1, k), s.at(t, i + 2, k), u)
+            }
+            p.push(curve(r[0], r[1], r[2], r[3], v))
+            if s.point {
+                // every row draws in toward its middle
+                let f = y.to_f32() / (ny - 1).to_f32()
+                let mid = s.at(t, 1, j).lerp(s.at(t, 1, j + 1), v)
+                p[y * nx + x] = mid.lerp(p[y * nx + x], 1.0 - f * f)
+            }
+        }
+    }
+    let n: Vec<math.Vec3> = Vec.with_capacity(nx * ny)
+    for y in 0..ny {
+        for x in 0..nx {
+            let l = p[y * nx + (if x > 0 { x - 1 } else { x })]
+            let r = p[y * nx + (if x + 1 < nx { x + 1 } else { x })]
+            let a = p[(if y > 0 { y - 1 } else { y }) * nx + x]
+            let b = p[(if y + 1 < ny { y + 1 } else { y }) * nx + x]
+            n.push(r.sub(l).cross(b.sub(a)).normalize_or_zero())
+        }
+    }
+    for y in 0..(ny - 1) {
+        for x in 0..(nx - 1) {
+            if x / fine == s.slit && y / fine > 2 { continue }
+            for (dx, dy) in [(0u64, 0u64), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
+                let k = (y + dy) * nx + x + dx
+                let deep = (y + dy).to_f32() / ny.to_f32()
+                let shade = 1.0 - 0.25 * deep
+                let a: [f32; 16] = [
+                    p[k].x, p[k].y, p[k].z, s.mat, n[k].x, n[k].y, n[k].z, 0.95, s.r * shade, s.g * shade, s.b * shade, 0.0
+                    (x + dx).to_f32() * 0.030, (y + dy).to_f32() * 0.040, 0.0, 0.0
+                ]
+                for f in a { out.push(f) }
+            }
+        }
+    }
+}

@@ -1,0 +1,82 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct PostU
+{
+    float4 a;
+    float4 b;
+};
+
+struct main0_out
+{
+    float4 o_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 i_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float ign(thread const float2& p)
+{
+    return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+}
+
+static inline __attribute__((always_inline))
+float3 film(thread const float3& x)
+{
+    return fast::clamp((x * ((x * 2.5099999904632568359375) + float3(0.02999999932944774627685546875))) / ((x * ((x * 2.4300000667572021484375) + float3(0.589999973773956298828125))) + float3(0.14000000059604644775390625)), float3(0.0), float3(1.0));
+}
+
+static inline __attribute__((always_inline))
+float h21(thread const float2& p)
+{
+    float3 q = fract(p.xyx * 0.103100001811981201171875);
+    q += float3(dot(q, q.yzx + float3(33.3300018310546875)));
+    return fract((q.x + q.y) * q.z);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant PostU& u [[buffer(0)]], texture2d<float> scene [[texture(0)]], texture2d<float> bloom [[texture(1)]], sampler sceneSmplr [[sampler(0)]], sampler bloomSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float2 q = in.i_uv - float2(0.5);
+    float r = dot(q, q);
+    float k = u.a.w;
+    float3 c = scene.sample(sceneSmplr, in.i_uv).xyz;
+    if (k > 0.00999999977648258209228515625)
+    {
+        float3 s = float3(0.0);
+        for (int i = 0; i < 14; i++)
+        {
+            float2 param = gl_FragCoord.xy;
+            float t = ((((float(i) + ign(param)) / 14.0) * k) * 0.0599999986588954925537109375) * smoothstep(0.0199999995529651641845703125, 0.300000011920928955078125, r);
+            float2 uv = float2(0.5) + (q * (1.0 - t));
+            s += float3(scene.sample(sceneSmplr, (uv + ((q * k) * 0.006000000052154064178466796875))).x, scene.sample(sceneSmplr, uv).y, scene.sample(sceneSmplr, (uv - ((q * k) * 0.008000000379979610443115234375))).z);
+        }
+        c = s / float3(14.0);
+    }
+    c += (bloom.sample(bloomSmplr, in.i_uv).xyz * 0.12999999523162841796875);
+    c *= (1.0 - (smoothstep(0.100000001490116119384765625, 0.62000000476837158203125, r) * 0.7200000286102294921875));
+    float l = dot(c, float3(0.300000011920928955078125, 0.60000002384185791015625, 0.100000001490116119384765625));
+    float3 cool = mix(float3(0.920000016689300537109375, 0.980000019073486328125, 1.10000002384185791015625), float3(1.08000004291534423828125, 0.89999997615814208984375, 0.980000019073486328125), float3(u.b.w));
+    float3 warm = float3(1.07000005245208740234375, 1.0, 0.89999997615814208984375);
+    c *= mix(cool, warm, float3(smoothstep(0.0199999995529651641845703125, 0.550000011920928955078125, l)));
+    float red = fast::clamp((c.x - (fast::max(c.y, c.z) * 1.60000002384185791015625)) / (c.x + 0.001000000047497451305389404296875), 0.0, 1.0);
+    c = mix(float3(l), c, float3(0.87999999523162841796875 + (0.3400000035762786865234375 * red)));
+    c = mix(c, float3(l * 0.89999997615814208984375), float3(u.b.y));
+    c = mix(fast::max(c, float3(0.0)), float3(0.550000011920928955078125, 0.0, 0.01200000010430812835693359375), float3(smoothstep(0.100000001490116119384765625, 0.5, r) * u.b.x));
+    float3 param_1 = fast::max(c, float3(0.0)) * 1.7000000476837158203125;
+    c = film(param_1);
+    c = powr(c, float3(0.4545454680919647216796875));
+    c = mix(c, (c * c) * (float3(3.0) - (c * 2.0)), float3(0.3499999940395355224609375));
+    float2 param_2 = gl_FragCoord.xy + float2(fract(u.a.z) * 531.0);
+    c += float3((h21(param_2) - 0.5) * 0.02199999988079071044921875);
+    out.o_color = float4(c * (1.0 - u.b.z), 1.0);
+    return out;
+}
+

@@ -1,0 +1,135 @@
+/// GLSL to SPIR-V (Linux, Windows) and Metal (macOS), with SDL_GPU's binding rules.
+///
+///   blood run hem.shaders.main                  every shader
+///   blood run hem.shaders.main -- ink.frag      only these
+///
+/// Only needed after editing a shader: the generated files in shaders/ are committed.
+/// Needs glslc, spirv-val and spirv-cross on the path.
+namespace hem.shaders
+
+const SRC: str = "src/render/shaders"
+
+/// One thing a shader reads: a texture, a uniform block or a storage buffer.
+struct Bound { name: str, group: u64, slot: u64 }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { all()? } catch { hem.shell.Stop { why } => { std.sys.Stdio.eprintln(why); 1 } }
+}
+
+fn all() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem.shell.Stop } {
+    hem.shell.at_home()?
+    hem.shell.folder("shaders")?
+    hem.shell.folder("out/shaders")?
+    let only = std.os.args()
+    let list = [n.clone() for n in hem.shell.names(SRC)? if (n.ends_with(".vert") || n.ends_with(".frag")) && (only.is_empty() || only.contains(n))]
+    // each step runs for every shader at once; whatever fails drops out of the ones after
+    let bad: Vec<str> = []
+    // Metal comes from an unoptimized module, which keeps the names the rebinding below needs
+    step(list, mut bad, "glslc") { n => ["-O", "--target-env=vulkan1.0", "-I", SRC.clone(), "$SRC/$n", "-o", "shaders/$n.spv"] }?
+    step(list, mut bad, "spirv-val") { n => ["--target-env", "vulkan1.0", "shaders/$n.spv"] }?
+    step(list, mut bad, "glslc") { n => ["-O0", "--target-env=vulkan1.0", "-I", SRC.clone(), "$SRC/$n", "-o", "out/shaders/$n.spv"] }?
+    let facts = step(list, mut bad, "spirv-cross") { n => ["out/shaders/$n.spv", "--reflect"] }?
+    let metal = step(list, mut bad, "spirv-cross") { n => ["out/shaders/$n.spv", "--msl", "--msl-version", "20100", "--msl-decoration-binding"] }?
+    for i in 0..list.len() {
+        if bad.contains(list[i]) { continue }
+        try { finish(list[i], facts[i], metal[i])? } catch {
+            hem.shell.Stop { why } => {
+                std.sys.Stdio.eprintln("FAIL ${list[i]}: $why")
+                bad.push(list[i].clone())
+            }
+        }
+    }
+    try { std.sys.Stdio.write_out("${list.len() - bad.len()}/${list.len()} shaders built\n")? } catch { _ => {} }
+    if bad.is_empty() { 0 } else { 1 }
+}
+
+/// Runs one program for every shader still standing, eight at a time, and returns what each printed.
+fn step(list: Vec<str>, mut bad: Vec<str>, program: str, args: str -> Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { hem.shell.Stop } {
+    let cmds: Vec<std.sys.Command> = []
+    for n in list { cmds.push(hem.shell.command(program, args(n))) }
+    let done = try { std.sys.run_batch(cmds, 8)? } catch { _ => fail hem.shell.stop("$program could not be started. Is it installed?") }
+    let said: Vec<str> = []
+    for i in 0..list.len() {
+        if !hem.shell.ended_well(done[i]) && !bad.contains(list[i]) {
+            std.sys.Stdio.eprintln("FAIL ${list[i]}\n$program: ${done[i].stderr}${done[i].stdout}")
+            bad.push(list[i].clone())
+        }
+        said.push(done[i].stdout.clone())
+    }
+    said
+}
+
+/// Checks the bindings, renumbers Metal's buffers and writes the Metal and the binding counts.
+fn finish(name: str, facts: str, metal: str) needs { std.sys.Fs } fails { hem.shell.Stop } {
+    let tex = bound(facts, "textures")?
+    let ubo = bound(facts, "ubos")?
+    let ssbo = bound(facts, "ssbos")?
+    let (reads, blocks): (u64, u64) = if name.ends_with(".vert") { (0, 1) } else { (2, 3) }
+    let at: u64 = 0
+    for b in joined(tex, ssbo) {
+        if b.group != reads { fail hem.shell.stop("${b.name} must be in set $reads") }
+        if b.slot != at { fail hem.shell.stop("resource bindings must be dense, textures first") }
+        at += 1
+    }
+    for i in 0..ubo.len() {
+        if ubo[i].group != blocks { fail hem.shell.stop("${ubo[i].name} must be in set $blocks") }
+        if ubo[i].slot != i { fail hem.shell.stop("uniform bindings must be dense") }
+    }
+    // Metal wants uniform buffers first, then storage buffers, in one index space
+    let text = metal.clone()
+    let n: u64 = 0
+    for b in joined(ubo, ssbo) {
+        text = rebind(text, b.name, n)?
+        n += 1
+    }
+    hem.shell.write("shaders/$name.msl", text)?
+    hem.shell.write("shaders/$name.txt", "${tex.len()} ${ssbo.len()} ${ubo.len()}\n")?
+}
+
+fn joined(a: Vec<Bound>, b: Vec<Bound>) -> Vec<Bound> {
+    let v = a.clone()
+    for x in b { v.push(x.clone()) }
+    v
+}
+
+fn bound(facts: str, kind: str) -> Vec<Bound> fails { hem.shell.Stop } {
+    try {
+        let v: Vec<Bound> = []
+        if std.json.Cursor.new(std.bytes.of_str(facts)).opt_field(kind)? is .Some(l) {
+            let list = l
+            while list.next_elem()? is .Some(e) {
+                v.push(Bound { name: e.field("name")?.as_str()?, group: e.field("set")?.as_u64()?, slot: e.field("binding")?.as_u64()? })
+            }
+        }
+        v.sort_by { a, b => if a.slot < b.slot { .Less } else if a.slot > b.slot { .Greater } else { .Equal } }
+        v
+    } catch { _ => fail hem.shell.stop("spirv-cross said something unexpected about $kind") }
+}
+
+/// Gives the one argument declared as `NAME& something [[buffer(..)]]` the index `n`.
+fn rebind(text: str, name: str, n: u64) -> str fails { hem.shell.Stop } {
+    let out = ""
+    let hits: u64 = 0
+    let from: u64 = 0
+    let mark = " $name& "
+    let tag = "[[buffer("
+    while std.text.find_sub_in(text, from, text.len(), mark) is .Some(at) {
+        let rest = at + mark.len()
+        let open = std.text.find_sub_in(text, rest, text.len(), tag) ?? text.len()
+        // only the variable's own name may stand between the two
+        let word = text[rest..open]
+        if open < text.len() && !word.contains(",") && !word.contains(")") && !word.contains("\n") {
+            let shut = std.text.find_sub_in(text, open, text.len(), ")]]") ?? text.len()
+            out.push(text[from..(open + tag.len())])
+            out.push("$n")
+            from = shut
+            hits += 1
+        } else {
+            out.push(text[from..rest])
+            from = rest
+        }
+    }
+    out.push(text[from..text.len()])
+    if hits != 1 { fail hem.shell.stop("rebound $name $hits times") }
+    out
+}

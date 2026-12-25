@@ -1,0 +1,246 @@
+/// The simulation's data. Nothing under `hem.sim` declares a `needs`, so the compiler guarantees it
+/// is a pure function of its state and inputs: the same inputs replay to the same world.
+namespace hem.sim
+
+pub const HZ: f32 = 120.0
+pub const DT: f32 = 0.008333333
+
+// ---- input ----
+pub const B_LIGHT: u32 = 1
+pub const B_HEAVY: u32 = 2
+pub const B_DODGE: u32 = 4
+pub const B_TRANSFORM: u32 = 8
+pub const B_GUN: u32 = 16
+pub const B_HEAL: u32 = 32
+pub const B_LOCK: u32 = 64
+pub const B_USE: u32 = 128
+pub const B_RUN: u32 = 256
+
+/// One tick of control. `mx` is right, `my` is forward, both relative to the camera.
+/// `pressed` holds buttons pushed since the last tick, which catches a release and a fresh press
+/// between two ticks. `lx`/`ly` turn the camera, in radians for this tick.
+@derive(Copy)
+pub struct Input { pub mx: f32 = 0.0, pub my: f32 = 0.0, pub lx: f32 = 0.0, pub ly: f32 = 0.0, pub held: u32 = 0, pub pressed: u32 = 0 }
+
+// ---- combat data ----
+/// Timings are seconds; `chain` is when a buffered action may cut the recovery short.
+@derive(Copy)
+pub struct Move {
+    pub wind: f32
+    pub act: f32
+    pub rec: f32
+    pub chain: f32
+    pub dmg: f32
+    pub poise: f32
+    pub stam: f32 = 0.0
+    pub reach: f32
+    pub arc: f32
+    pub lunge: f32 = 0.0
+    pub stop: f32 = 0.05
+    pub push: f32 = 1.0
+    /// Knocks its victim down instead of flinching them.
+    pub heavy: bool = false
+    /// Parryable from this time until the blow lands.
+    pub parry: f32 = 0.0
+    /// The attacker stops turning toward its victim here.
+    pub track: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum PState { Free, Attack, Dodge, Gun, Heal, Hit, Down, Visceral, Dead, Rest }
+
+@derive(Copy, Eq, Show)
+pub enum FState { Idle, Alert, Chase, Circle, Attack, Stagger, Parried, Gored, Retreat, Dead }
+
+@derive(Copy, Eq, Show)
+pub enum Ev {
+    Swing, SwingHeavy, Hit, HitHeavy, Hurt, HurtHeavy, Parry, Shot, DryFire, Gore, GoreOut, Dodge, Step, Heal, Transform,
+    FoeAlert, FoeWind, FoeSwing, Glint, FoeDie, Die, Rally, Lantern, Respawn, WallHit, Exhausted, Clear, Charged,
+    /// A blow landed but did not stop the swing; a shot came before the parry window.
+    Shrug, Early
+}
+
+@derive(Copy)
+pub struct Event { pub kind: Ev, pub pos: math.Vec3, pub dir: math.Vec3, pub amt: f32 = 1.0, pub foe: u64 = 0 }
+
+/// Few enough that a parry is a choice, not a habit.
+pub const MAX_BULLETS: u32 = 6
+
+// ---- actors ----
+@derive(Copy)
+pub struct Player {
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub yaw: f32 = 0.0
+    pub state: PState = .Free
+    pub t: f32 = 0.0
+    pub move_id: u64 = 0
+    pub combo: u64 = 0
+    /// Swings started, ever; tells one attack's animation from the next.
+    pub swings: u64 = 0
+    pub charge: f32 = 0.0
+    pub hp: f32 = 100.0
+    pub max_hp: f32 = 100.0
+    /// The top of the regainable part of the health bar.
+    pub rally: f32 = 100.0
+    pub rally_hold: f32 = 0.0
+    pub stam: f32 = 100.0
+    pub stam_wait: f32 = 0.0
+    /// Ran out of breath: no sprinting, and only weak blows, until some has come back.
+    pub winded: bool = false
+    pub vials: u32 = 5
+    pub bullets: u32 = MAX_BULLETS
+    /// 0 is the folded saw, 1 the long cleaver.
+    pub form: u32 = 0
+    pub fold: f32 = 0.0
+    pub iframes: f32 = 0.0
+    pub dodge_dir: math.Vec3
+    pub buf: u32 = 0
+    pub buf_t: f32 = 0.0
+    pub prev_held: u32 = 0
+    /// Index into `foes` plus one; 0 is unlocked.
+    pub lock: u64 = 0
+    pub grab: u64 = 0
+    /// Who the pistol was drawn on, counted the same way.
+    pub mark: u64 = 0
+    /// Bit per foe already struck by the current swing.
+    pub struck: u64 = 0
+    /// How many it has already gone through; each costs it force.
+    pub through: u32 = 0
+    /// Swung without breath: it cuts, but stops nobody and wins nothing back.
+    pub weak: bool = false
+    pub gait: f32 = 0.0
+    /// Moves in the new manner. Changes nothing but the look of it.
+    pub flair: bool = true
+    /// Which of the four weapons is carried. They cut alike; only the handling differs.
+    pub arm: u32 = 1
+    pub feet: hem.pose.Feet = hem.pose.Feet {}
+    pub flash: f32 = 0.0
+    /// Look input gathered while locked on; enough of it flicks to another target.
+    pub flick: f32 = 0.0
+    pub flick_wait: f32 = 0.0
+    pub anim: hem.pose.Anim
+}
+
+@derive(Copy)
+pub struct Foe {
+    pub kind: u32 = 0
+    pub home: math.Vec3
+    pub home_yaw: f32 = 0.0
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub yaw: f32 = 0.0
+    pub state: FState = .Idle
+    pub t: f32 = 0.0
+    pub wait: f32 = 0.0
+    pub move_id: u64 = 0
+    pub hp: f32 = 110.0
+    pub max_hp: f32 = 110.0
+    pub hp_shown: f32 = 110.0
+    pub bar_t: f32 = 0.0
+    pub poise: f32 = 42.0
+    pub poise_wait: f32 = 0.0
+    pub struck: bool = false
+    pub token: bool = false
+    /// Blows taken in a row without a chance to answer.
+    pub reels: u32 = 0
+    pub side: f32 = 1.0
+    pub gait: f32 = 0.0
+    pub flash: f32 = 0.0
+    pub push: math.Vec3
+    pub anim: hem.pose.Anim
+}
+
+@derive(Copy)
+pub struct Cam {
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.15
+    pub focus: math.Vec3
+    pub dist: f32 = 4.4
+    pub trauma: f32 = 0.0
+    pub kick: math.Vec3
+    pub fov: f32 = 0.98
+    /// How far the eye sits to the hunter's left, so a locked foe is never hidden behind them.
+    pub side: f32 = 0.22
+    /// Extra height when a wall forces the eye close.
+    pub lift: f32 = 0.0
+}
+
+// ---- level ----
+/// A solid box, turned `yaw` about its centre.
+@derive(Copy)
+pub struct Wall { pub c: math.Vec3, pub h: math.Vec3, pub yaw: f32 = 0.0, pub look: u32 = 0 }
+/// A walkable rectangle whose height runs from `y0` at -z to `y1` at +z in its own frame.
+@derive(Copy)
+pub struct Floor { pub x: f32, pub z: f32, pub hx: f32, pub hz: f32, pub yaw: f32 = 0.0, pub y0: f32 = 0.0, pub y1: f32 = 0.0 }
+@derive(Copy)
+pub struct Lamp { pub pos: math.Vec3, pub r: f32, pub g: f32, pub b: f32, pub range: f32 }
+
+pub struct Level {
+    pub walls: Vec<Wall>
+    pub floors: Vec<Floor>
+    pub lamps: Vec<Lamp>
+    pub spawn: math.Vec3
+    pub spawn_yaw: f32 = 0.0
+    pub lantern: math.Vec3
+    pub foes: Vec<Foe>
+    /// Who else turns up, one or more each night after the first.
+    pub late: Vec<(u32, Foe)>
+}
+
+pub struct World {
+    pub tick: u64 = 0
+    pub time: f32 = 0.0
+    pub rng: u64 = 0x9E3779B97F4A7C15
+    pub p: Player
+    pub foes: Vec<Foe>
+    pub cam: Cam
+    pub level: Level
+    pub events: Vec<Event>
+    /// Seconds of frozen time left after a solid hit.
+    pub stop: f32 = 0.0
+    pub fade: f32 = 1.0
+    pub deaths: u32 = 0
+    pub kills: u32 = 0
+    pub cleared: bool = false
+    /// How many times the yard has been cleared and woken again; each makes the foes hungrier.
+    pub night: u32 = 0
+}
+
+// ---- helpers ----
+pub fn fwd(yaw: f32) -> math.Vec3 { math.Vec3.new(std.f32.sin(yaw), 0.0, std.f32.cos(yaw)) }
+pub fn right(yaw: f32) -> math.Vec3 { math.Vec3.new(-std.f32.cos(yaw), 0.0, std.f32.sin(yaw)) }
+pub fn yaw_of(d: math.Vec3) -> f32 { std.f32.atan2(d.x, d.z) }
+pub fn flat(v: math.Vec3) -> math.Vec3 { math.Vec3.new(v.x, 0.0, v.z) }
+
+/// The signed turn from `a` to `b`, in -pi..pi.
+pub fn wrap(a: f32) -> f32 {
+    let r = std.f32.rem_euclid(a + std.f32.PI, 2.0 * std.f32.PI)
+    r - std.f32.PI
+}
+pub fn turn_toward(from: f32, to: f32, step: f32) -> f32 {
+    let d = wrap(to - from)
+    if d.abs() <= step { to } else { wrap(from + step * std.f32.signum(d)) }
+}
+pub fn approach(a: f32, b: f32, step: f32) -> f32 {
+    if (b - a).abs() <= step { b } else { a + step * std.f32.signum(b - a) }
+}
+/// Frame-rate independent smoothing toward `b`.
+pub fn ease_to(a: f32, b: f32, rate: f32) -> f32 { a + (b - a) * (1.0 - std.f32.exp(-rate * DT)) }
+
+pub fn World.rand(mut w: World) -> f32 {
+    let x = w.rng
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    w.rng = x
+    (x >> 40).to_f32() / 16777216.0
+}
+
+pub fn World.emit(mut w: World, kind: Ev, pos: math.Vec3, dir: math.Vec3, amt: f32) {
+    w.events.push(Event { kind, pos, dir, amt })
+}
+/// An event that belongs to foe `i`.
+pub fn World.emit_foe(mut w: World, kind: Ev, pos: math.Vec3, dir: math.Vec3, i: u64) {
+    w.events.push(Event { kind, pos, dir, foe: i })
+}

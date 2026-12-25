@@ -1,0 +1,74 @@
+/// A batch of 2D quads: boxes, rings, glows and text, in pixels.
+namespace hem.ui
+
+@derive(Copy)
+pub struct Rgba { pub r: f32, pub g: f32, pub b: f32, pub a: f32 = 1.0 }
+pub fn Rgba.fade(c: Rgba, k: f32) -> Rgba { Rgba { r: c.r, g: c.g, b: c.b, a: c.a * k } }
+
+pub const BONE: Rgba = Rgba { r: 0.90, g: 0.85, b: 0.74 }
+pub const ASH: Rgba = Rgba { r: 0.58, g: 0.56, b: 0.54 }
+pub const BLOOD: Rgba = Rgba { r: 0.62, g: 0.03, b: 0.05 }
+pub const BLACK: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0 }
+
+pub struct Ui { pub q: Vec<f32>, pub w: f32 = 1.0, pub h: f32 = 1.0, pub k: f32 = 1.0, pub font: hem.font.Font }
+
+/// Starts a frame `w` by `h` pixels. `k` is pixels per 1080-line unit.
+pub fn Ui.begin(mut u: Ui, w: f32, h: f32) {
+    u.q.clear()
+    u.w = w
+    u.h = h
+    u.k = h / 1080.0
+}
+
+pub fn Ui.quad(mut u: Ui, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], c: Rgba, p: [f32; 4]) {
+    for v in [x, y, w, h] { u.q.push(v) }
+    for v in uv { u.q.push(v) }
+    for v in [c.r, c.g, c.b, c.a] { u.q.push(v) }
+    for v in p { u.q.push(v) }
+}
+const NO_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+pub fn Ui.rect(mut u: Ui, x: f32, y: f32, w: f32, h: f32, radius: f32, c: Rgba) {
+    if w > 0.2 { u.quad(x, y, w, h, NO_UV, c, [0.0, radius, 0.0, 0.0]) }
+}
+pub fn Ui.ring(mut u: Ui, x: f32, y: f32, w: f32, h: f32, radius: f32, line: f32, c: Rgba) { u.quad(x, y, w, h, NO_UV, c, [2.0, radius, line, 0.0]) }
+/// A box turned about its centre.
+pub fn Ui.tilted(mut u: Ui, cx: f32, cy: f32, w: f32, h: f32, angle: f32, c: Rgba) { u.quad(cx - w * 0.5, cy - h * 0.5, w, h, NO_UV, c, [0.0, 0.0, 0.0, angle]) }
+pub fn Ui.glow(mut u: Ui, cx: f32, cy: f32, w: f32, h: f32, power: f32, c: Rgba) { u.quad(cx - w * 0.5, cy - h * 0.5, w, h, NO_UV, c, [3.0, power, 0.0, 0.0]) }
+
+/// Width of `s` at cap height `size`, with `track` extra cap heights between letters.
+pub fn Ui.measure(u: Ui, s: str, size: f32, track: f32) -> f32 {
+    let x: f32 = 0.0
+    for b in std.bytes.of_str(s) {
+        match hem.font.lookup(b) {
+            .Some((i, k)) => { x += (u.font.glyphs[i].adv + track) * size * k }
+            .None => { x += (0.42 + track) * size }
+        }
+    }
+    x
+}
+
+/// Text with its cap tops at `y`. `heavy` thickens it; a dark halo keeps it legible over anything.
+pub fn Ui.text(mut u: Ui, s: str, x: f32, y: f32, size: f32, track: f32, c: Rgba) {
+    u.run(s, x, y, size, track, BLACK.fade(c.a * 0.75), 0.9, 0.17)
+    u.run(s, x, y, size, track, c, 0.0, 0.0)
+}
+pub fn Ui.text_mid(mut u: Ui, s: str, cx: f32, y: f32, size: f32, track: f32, c: Rgba) {
+    let w = u.measure(s, size, track) - track * size
+    u.text(s, cx - w * 0.5, y, size, track, c)
+}
+priv fn Ui.run(mut u: Ui, s: str, x0: f32, y: f32, size: f32, track: f32, c: Rgba, soft: f32, bold: f32) {
+    let x = x0
+    for b in std.bytes.of_str(s) {
+        match hem.font.lookup(b) {
+            .Some((i, k)) => {
+                let g = u.font.glyphs[i]
+                let px = size * k / hem.font.EM
+                let cell = hem.font.CELL.to_f32() * px
+                let top = y + size * (1.0 - k)
+                u.quad(x - hem.font.PAD * px, top - hem.font.PAD * px, cell, cell, [g.u0, g.v0, g.u1, g.v1], c, [1.0, soft, bold, 0.0])
+                x += (g.adv + track) * size * k
+            }
+            .None => { x += (0.42 + track) * size }
+        }
+    }
+}

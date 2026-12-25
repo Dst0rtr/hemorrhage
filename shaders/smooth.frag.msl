@@ -1,0 +1,56 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 o_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 i_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float L(thread const float3& c)
+{
+    return dot(c, float3(0.2989999949932098388671875, 0.58700001239776611328125, 0.114000000059604644775390625));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> src [[texture(0)]], sampler srcSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float2 p = float2(1.0) / float2(int2(src.get_width(), src.get_height()));
+    float3 m = src.sample(srcSmplr, in.i_uv).xyz;
+    float3 param = src.sample(srcSmplr, (in.i_uv + (float2(-1.0) * p))).xyz;
+    float nw = L(param);
+    float3 param_1 = src.sample(srcSmplr, (in.i_uv + (float2(1.0, -1.0) * p))).xyz;
+    float ne = L(param_1);
+    float3 param_2 = src.sample(srcSmplr, (in.i_uv + (float2(-1.0, 1.0) * p))).xyz;
+    float sw = L(param_2);
+    float3 param_3 = src.sample(srcSmplr, (in.i_uv + (float2(1.0) * p))).xyz;
+    float se = L(param_3);
+    float3 param_4 = m;
+    float c = L(param_4);
+    float lo = fast::min(c, fast::min(fast::min(nw, ne), fast::min(sw, se)));
+    float hi = fast::max(c, fast::max(fast::max(nw, ne), fast::max(sw, se)));
+    if ((hi - lo) < fast::max(0.02999999932944774627685546875, hi * 0.100000001490116119384765625))
+    {
+        out.o_color = float4(m, 1.0);
+        return out;
+    }
+    float2 d = float2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    float red = fast::max((((nw + ne) + sw) + se) * 0.03125, 0.00779999978840351104736328125);
+    d = fast::clamp(d / float2(fast::min(abs(d.x), abs(d.y)) + red), float2(-8.0), float2(8.0)) * p;
+    float3 a = (src.sample(srcSmplr, (in.i_uv + (d * (-0.16666667163372039794921875)))).xyz + src.sample(srcSmplr, (in.i_uv + (d * 0.16666667163372039794921875))).xyz) * 0.5;
+    float3 b = (a * 0.5) + ((src.sample(srcSmplr, (in.i_uv - (d * 0.5))).xyz + src.sample(srcSmplr, (in.i_uv + (d * 0.5))).xyz) * 0.25);
+    float3 param_5 = b;
+    float l = L(param_5);
+    out.o_color = float4(select(b, a, bool3((l < lo) || (l > hi))), 1.0);
+    return out;
+}
+

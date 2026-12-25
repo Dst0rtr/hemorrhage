@@ -1,0 +1,401 @@
+/// The renderer. Moon shadows; one lit pass that also writes normals and distance; then fog marched
+/// through the shadow map, contact occlusion, reflections in standing water, bloom and grading.
+namespace hem.render
+
+const SHADOW: u32 = 4096
+const HALF: f32 = 27.0
+const MAX_INST: u32 = 6000
+const MAX_QUADS: u32 = 3000
+const MAX_BODIES: u32 = 24
+const MAX_CLOTH: u32 = 12000
+const LEVELS: u64 = 6
+pub const LIGHTS: u64 = 16
+const TEX: u32 = 1024
+/// The most pixels the 3D picture is drawn with.
+const PIXELS: f32 = 2400000.0
+
+/// A run of indices.
+@derive(Copy)
+struct Part { first: u32, n: u32 }
+
+pub struct Renderer {
+    pub d: hem.gpu.Device
+    shadow_pipe: u64
+    lit_pipe: u64
+    sky_pipe: u64
+    ao_pipe: u64
+    air_pipe: u64
+    blend_pipe: u64
+    glow_pipe: u64
+    down_pipe: u64
+    up_pipe: u64
+    post_pipe: u64
+    ink_pipe: u64
+    smooth_pipe: u64
+    ui_pipe: u64
+    /// The kit of small parts, drawn many at a time.
+    kit: u64
+    kit_at: Vec<(u32, u32)>
+    /// Sculpted meshes: the hunter, three townsfolk, the street, the skyline, three leads, four weapons.
+    verts: u64
+    index: u64
+    parts: Vec<Part>
+    insts: hem.gpu.Stream
+    bones: hem.gpu.Stream
+    cloth: hem.gpu.Stream
+    quads: hem.gpu.Stream
+    mat_a: u64
+    mat_b: u64
+    font: u64
+    linear: u64
+    /// Distances must be read exactly, never blended across an edge.
+    near: u64
+    wrap: u64
+    compare: u64
+    shadow: hem.gpu.Target
+    hdr: hem.gpu.Target
+    surf: hem.gpu.Target
+    dist: hem.gpu.Target
+    depth: hem.gpu.Target
+    ao: hem.gpu.Target
+    air: hem.gpu.Target
+    full: hem.gpu.Target
+    ldr: hem.gpu.Target
+    bloom: Vec<hem.gpu.Target>
+    /// How much of `PIXELS` this machine can keep up with, and how it has been doing lately.
+    pub quality: f32 = 1.0
+    slow: f32 = 0.0
+    calm: f32 = 0.0
+}
+
+/// What the camera sees this frame.
+pub struct View {
+    pub eye: math.Vec3
+    pub dir: math.Vec3
+    pub fov: f32
+    pub focus: math.Vec3
+    pub hurt: f32
+    pub desat: f32
+    pub fade: f32
+    pub blood: f32
+    /// 0..1: how hard the last blow landed.
+    pub punch: f32
+    pub time: f32
+    /// 0 is the painted look; 1..3 are the drawn ones.
+    pub ink: u32
+    pub lights: Vec<hem.sim.Lamp>
+}
+
+pub fn new(d: hem.gpu.Device, dir: str, out_fmt: u32, font: hem.font.Font, level: hem.sim.Level) -> Renderer needs { hem.sdl.Sdl, std.sys.Fs, std.tasks.Tasks } fails { hem.gpu.GpuError } {
+    let F = hem.sdl.FMT_RGBA16F
+    let (kit, kit_at) = hem.draw.meshes()
+    // every sculpture is its own job, and each splits again across the cores
+    let made = scope {
+        let hero = fork { hem.people.hunter() }
+        let a = fork { hem.people.villager(0) }
+        let b = fork { hem.people.villager(1) }
+        let c = fork { hem.people.villager(2) }
+        let street = fork { hem.city.street(level) }
+        let far = fork { hem.city.skyline() }
+        let h1 = fork { hem.heroes.make(1) }
+        let h2 = fork { hem.heroes.make(2) }
+        let h3 = fork { hem.heroes.make(3) }
+        [std.tasks.Task.join_ok(move hero), std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move street), std.tasks.Task.join_ok(move far), std.tasks.Task.join_ok(move h1), std.tasks.Task.join_ok(move h2), std.tasks.Task.join_ok(move h3)
+            hem.arms.make(1), hem.arms.make(2), hem.arms.make(3), hem.arms.make(4)]
+    }
+    let all = hem.mesh.new()
+    let parts: Vec<Part> = []
+    for m in made {
+        let first = all.i.len().to_u32()
+        all.join(m)
+        parts.push(Part { first, n: all.i.len().to_u32() - first })
+    }
+    let (mat_a, mat_b) = materials(d, dir)?
+    Renderer {
+        d
+        shadow_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "lit.vert", fs: "depth.frag", colors: [], depth: true, cull: 0, bias: 1.0, bias_slope: 2.0 })?
+        lit_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "lit.vert", fs: "lit.frag", colors: [F, F, hem.sdl.FMT_R32F], depth: true, cull: 0 })?
+        sky_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "sky.vert", fs: "sky.frag", colors: [F, F, hem.sdl.FMT_R32F], depth: true, depth_write: false, cull: 0 })?
+        ao_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "ao.frag", colors: [hem.sdl.FMT_R8], cull: 0 })?
+        air_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "air.frag", colors: [F], cull: 0 })?
+        blend_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "blend.frag", colors: [F], cull: 0 })?
+        glow_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "glow.vert", fs: "glow.frag", colors: [F], depth: true, depth_write: false, blend: .Premul, cull: 0 })?
+        down_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "down.frag", colors: [F], cull: 0 })?
+        up_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "up.frag", colors: [F], blend: .Add, cull: 0 })?
+        post_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "post.frag", colors: [hem.sdl.FMT_RGBA8], cull: 0 })?
+        ink_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "ink.frag", colors: [hem.sdl.FMT_RGBA8], cull: 0 })?
+        smooth_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "smooth.frag", colors: [out_fmt], cull: 0 })?
+        ui_pipe: hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "ui.vert", fs: "ui.frag", colors: [out_fmt], blend: .Alpha, cull: 0 })?
+        kit: hem.gpu.static_f32(d, hem.sdl.BUF_STORAGE, kit)?
+        kit_at
+        verts: hem.gpu.static_f32(d, hem.sdl.BUF_STORAGE, all.v)?
+        index: hem.gpu.static_u32(d, hem.sdl.BUF_INDEX, all.i)?
+        parts
+        insts: hem.gpu.stream(d, MAX_INST * 80)?
+        bones: hem.gpu.stream(d, MAX_BODIES * 30 * 48)?
+        cloth: hem.gpu.stream(d, MAX_CLOTH * 64)?
+        quads: hem.gpu.stream(d, MAX_QUADS * 64)?
+        mat_a
+        mat_b
+        font: hem.gpu.static_texture(d, (hem.font.CELL * hem.font.COLS).to_u32(), (hem.font.CELL * hem.font.ROWS).to_u32(), hem.sdl.FMT_R8, font.pixels)?
+        linear: hem.sdl.Sdl.create_sampler(d.dev, hem.sdl.SamplerInfo {})
+        near: hem.sdl.Sdl.create_sampler(d.dev, hem.sdl.SamplerInfo { min: 0, mag: 0, mip: 0 })
+        wrap: hem.sdl.Sdl.create_sampler(d.dev, hem.sdl.SamplerInfo { u: 0, v: 0, aniso: 8.0, aniso_on: true })
+        compare: hem.sdl.Sdl.create_sampler(d.dev, hem.sdl.SamplerInfo { compare_on: true, compare: 4 })
+        shadow: hem.gpu.target(d, SHADOW, SHADOW, hem.sdl.FMT_D32F)?
+        hdr: hem.gpu.target(d, 16, 16, F)?
+        surf: hem.gpu.target(d, 16, 16, F)?
+        dist: hem.gpu.target(d, 16, 16, hem.sdl.FMT_R32F)?
+        depth: hem.gpu.target(d, 16, 16, hem.sdl.FMT_D32F)?
+        ao: hem.gpu.target(d, 16, 16, hem.sdl.FMT_R8)?
+        air: hem.gpu.target(d, 16, 16, F)?
+        full: hem.gpu.target(d, 16, 16, F)?
+        ldr: hem.gpu.target(d, 16, 16, hem.sdl.FMT_RGBA8)?
+        bloom: []
+    }
+}
+
+/// Paints every surface the city is made of into two texture arrays, on the GPU.
+priv fn materials(d: hem.gpu.Device, dir: str) -> (u64, u64) needs { hem.sdl.Sdl, std.sys.Fs } fails { hem.gpu.GpuError } {
+    let f = hem.sdl.FMT_RGBA8
+    let pipe = hem.gpu.pipeline(d, dir, hem.gpu.PipeSpec { vs: "full.vert", fs: "forge.frag", colors: [f, f], cull: 0 })?
+    let info = hem.sdl.TextureInfo { kind: 1, format: f, usage: hem.sdl.USAGE_COLOR | hem.sdl.USAGE_SAMPLER, w: TEX, h: TEX, layers: hem.mesh.LAYERS, levels: 11 }
+    let a = hem.sdl.Sdl.create_texture(d.dev, info)
+    let b = hem.sdl.Sdl.create_texture(d.dev, info)
+    if a == 0 || b == 0 { fail hem.gpu.GpuError { what: "material textures: ${hem.sdl.error()}" } }
+    for i in 0..hem.mesh.LAYERS {
+        let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+        let p = hem.sdl.Sdl.begin_pass_nodepth(cmd, [hem.sdl.ColorTarget { texture: a, layer: i }, hem.sdl.ColorTarget { texture: b, layer: i }], 2, 0)
+        hem.sdl.Sdl.bind_pipeline(p, pipe)
+        hem.sdl.Sdl.push_fs(cmd, 0, [i.to_f32(), 0.0, 0.0, 0.0], 16)
+        hem.sdl.Sdl.draw(p, 3, 1, 0, 0)
+        hem.sdl.Sdl.end_pass(p)
+        let _ = hem.sdl.Sdl.submit(cmd)
+    }
+    let cmd = hem.sdl.Sdl.acquire_cmd(d.dev)
+    hem.sdl.Sdl.gen_mipmaps(cmd, a)
+    hem.sdl.Sdl.gen_mipmaps(cmd, b)
+    let _ = hem.sdl.Sdl.submit(cmd)
+    (a, b)
+}
+
+/// Told how long each frame took. Draws smaller after most of a second of slow ones; tries again, once in
+/// a long while, when there has been nothing but quick ones.
+pub fn Renderer.pace(mut r: Renderer, dt: f32) {
+    // one long hitch says nothing about the picture's size
+    if dt > 0.10 { return }
+    r.slow = std.f32.max(0.0, r.slow + (if dt > 0.0185 { dt } else { -dt * 0.7 }))
+    r.calm = if dt < 0.0100 { r.calm + dt } else { std.f32.max(0.0, r.calm - dt * 6.0) }
+    if r.slow > 0.7 && r.quality > 0.36 {
+        r.quality *= 0.78
+        r.slow = 0.0
+        r.calm = -20.0
+    } else if r.calm > 12.0 && r.quality < 1.0 {
+        r.quality = std.f32.min(1.0, r.quality / 0.78)
+        r.calm = 0.0
+    }
+}
+
+priv fn push_mat(mut v: Vec<f32>, m: math.Mat4) {
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { for f in [c.x, c.y, c.z, c.w] { v.push(f) } }
+}
+
+pub fn projection(v: View, aspect: f32) -> math.Mat4 {
+    let p = math.Mat4.perspective_rh_zo(v.fov, aspect, 0.08, 260.0)
+    p.mul(math.Mat4.look_to_rh(v.eye, v.dir, math.Vec3.new(0.0, 1.0, 0.0)))
+}
+
+/// Where a world point lands on a `w` by `h` screen, or `None` behind the camera.
+pub fn project(vp: math.Mat4, p: math.Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
+    let c = vp.mul_vec4(math.Vec4.new(p.x, p.y, p.z, 1.0))
+    if c.w < 0.1 { return .None }
+    .Some(((c.x / c.w * 0.5 + 0.5) * w, (0.5 - c.y / c.w * 0.5) * h))
+}
+
+/// Remakes every screen-sized target.
+priv fn Renderer.resize(mut r: Renderer, w: u32, h: u32) needs { hem.sdl.Sdl } fails { hem.gpu.GpuError } {
+    let d = r.d
+    for t in [r.hdr, r.surf, r.dist, r.depth, r.ao, r.air, r.full, r.ldr] { hem.sdl.Sdl.release_texture(d.dev, t.tex) }
+    for t in r.bloom { hem.sdl.Sdl.release_texture(d.dev, t.tex) }
+    let F = hem.sdl.FMT_RGBA16F
+    let hw = (w + 1) / 2
+    let hh = (h + 1) / 2
+    r.hdr = hem.gpu.target(d, w, h, F)?
+    r.surf = hem.gpu.target(d, w, h, F)?
+    r.dist = hem.gpu.target(d, w, h, hem.sdl.FMT_R32F)?
+    r.depth = hem.gpu.target(d, w, h, hem.sdl.FMT_D32F)?
+    r.ao = hem.gpu.target(d, hw, hh, hem.sdl.FMT_R8)?
+    r.air = hem.gpu.target(d, hw, hh, F)?
+    r.full = hem.gpu.target(d, w, h, F)?
+    r.ldr = hem.gpu.target(d, w, h, hem.sdl.FMT_RGBA8)?
+    r.bloom.clear()
+    let bw = hw
+    let bh = hh
+    for _ in 0..LEVELS {
+        r.bloom.push(hem.gpu.target(d, std.num.max(bw, 2), std.num.max(bh, 2), F)?)
+        bw /= 2
+        bh /= 2
+    }
+}
+
+/// A pass that covers `to` with one triangle.
+priv fn Renderer.fill(r: Renderer, cmd: u64, pipe: u64, to: hem.gpu.Target, load: u32, from: [hem.sdl.TexSampler]) needs { hem.sdl.Sdl } {
+    let p = hem.sdl.Sdl.begin_pass_nodepth(cmd, [hem.sdl.ColorTarget { texture: to.tex, load, cycle: load != hem.sdl.LOAD }], 1, 0)
+    hem.sdl.Sdl.bind_pipeline(p, pipe)
+    hem.sdl.Sdl.bind_fs_samplers(p, 0, from, from.len().to_u32())
+    hem.sdl.Sdl.draw(p, 3, 1, 0, 0)
+    hem.sdl.Sdl.end_pass(p)
+}
+priv fn Renderer.exact(r: Renderer, t: hem.gpu.Target) -> hem.sdl.TexSampler { hem.sdl.TexSampler { texture: t.tex, sampler: r.near } }
+priv fn Renderer.tex(r: Renderer, t: hem.gpu.Target) -> hem.sdl.TexSampler { hem.sdl.TexSampler { texture: t.tex, sampler: r.linear } }
+
+/// Draws the scene and UI into `out`, a `sw` by `sh` texture.
+pub fn Renderer.frame(mut r: Renderer, cmd: u64, out: u64, sw: u32, sh: u32, v: View, s: hem.draw.Scene, ui: [f32]) needs { hem.sdl.Sdl } fails { hem.gpu.GpuError } {
+    let d = r.d
+    // very dense screens are drawn a little smaller and scaled up; lettering stays full size
+    let k = std.f32.min(1.0, std.f32.sqrt(PIXELS * r.quality / (sw.to_f32() * sh.to_f32())))
+    let w = (sw.to_f32() * k).to_u32()
+    let h = (sh.to_f32() * k).to_u32()
+    if r.hdr.w != w || r.hdr.h != h { r.resize(w, h)? }
+    // instances: every small mesh in turn, then the glows
+    let all: Vec<f32> = []
+    let draws: Vec<(u32, u32)> = []
+    for m in s.solid {
+        draws.push(((all.len() / 20).to_u32(), (m.len() / 20).to_u32()))
+        for f in m { all.push(f) }
+    }
+    let glow = ((all.len() / 20).to_u32(), (s.glow.len() / 20).to_u32())
+    for f in s.glow { all.push(f) }
+    let cp = hem.sdl.Sdl.begin_copy(cmd)
+    r.insts.fill(d, cp, all)
+    r.bones.fill(d, cp, s.bones)
+    r.cloth.fill(d, cp, s.cloth)
+    r.quads.fill(d, cp, ui)
+    hem.sdl.Sdl.end_copy(cp)
+
+    // the light comes from the moon's side of the sky, but from higher up, so it reaches the street
+    let sun = math.Vec3.new(0.30, 0.66, 0.69).normalize_or_zero()
+    let moon = math.Vec3.new(0.020, 0.205, 1.0).normalize_or_zero()
+    // the lit ground lies mostly ahead of the hunter; snapped to texels so edges hold still
+    let look = math.Mat4.look_to_rh(math.Vec3.ZERO, sun.scale(-1.0), math.Vec3.new(0.0, 1.0, 0.0))
+    let f = v.focus.add(hem.sim.flat(v.dir).normalize_or_zero().scale(10.0))
+    let c = look.mul_vec4(math.Vec4.new(f.x, f.y, f.z, 1.0))
+    let texel = 2.0 * HALF / SHADOW.to_f32()
+    let cx = std.f32.floor(c.x / texel) * texel
+    let cy = std.f32.floor(c.y / texel) * texel
+    let svp = math.Mat4.orthographic_rh_zo(cx - HALF, cx + HALF, cy - HALF, cy + HALF, -c.z - 60.0, -c.z + 50.0).mul(look)
+    let vp = projection(v, w.to_f32() / h.to_f32())
+    let u: Vec<f32> = []
+    push_mat(mut u, vp)
+    push_mat(mut u, svp)
+    push_mat(mut u, vp.try_inverse() ?? math.Mat4.IDENTITY)
+    let n = std.num.min(v.lights.len(), LIGHTS)
+    for f in [v.eye.x, v.eye.y, v.eye.z, v.blood, sun.x, sun.y, sun.z, v.ink.to_f32(), v.time, n.to_f32(), v.punch, 1.7, moon.x, moon.y, moon.z, 0.0] { u.push(f) }
+    for i in 0..LIGHTS {
+        if i < n {
+            let l = v.lights[i]
+            for f in [l.pos.x, l.pos.y, l.pos.z, l.range, l.r, l.g, l.b, 0.0] { u.push(f) }
+        } else { for _ in 0..8u64 { u.push(0.0) } }
+    }
+    let ub = (u.len() * 4).to_u32()
+    hem.sdl.Sdl.push_vs(cmd, 0, u, ub)
+    hem.sdl.Sdl.push_fs(cmd, 0, u, ub)
+
+    let sp = hem.sdl.Sdl.begin_pass(cmd, [], 0, hem.sdl.DepthTarget { texture: r.shadow.tex, cycle: true })
+    hem.sdl.Sdl.bind_pipeline(sp, r.shadow_pipe)
+    r.solids(cmd, sp, draws, s, true)
+    hem.sdl.Sdl.end_pass(sp)
+
+    let mp = hem.sdl.Sdl.begin_pass(cmd, [
+        hem.sdl.ColorTarget { texture: r.hdr.tex, load: hem.sdl.DONT_CARE, cycle: true }
+        hem.sdl.ColorTarget { texture: r.surf.tex, load: hem.sdl.DONT_CARE, cycle: true }
+        hem.sdl.ColorTarget { texture: r.dist.tex, load: hem.sdl.DONT_CARE, cycle: true }
+    ], 3, hem.sdl.DepthTarget { texture: r.depth.tex, cycle: true })
+    hem.sdl.Sdl.bind_pipeline(mp, r.lit_pipe)
+    hem.sdl.Sdl.bind_fs_samplers(mp, 0, [
+        hem.sdl.TexSampler { texture: r.shadow.tex, sampler: r.compare }
+        hem.sdl.TexSampler { texture: r.mat_a, sampler: r.wrap }
+        hem.sdl.TexSampler { texture: r.mat_b, sampler: r.wrap }
+    ], 3)
+    r.solids(cmd, mp, draws, s, false)
+    hem.sdl.Sdl.bind_pipeline(mp, r.sky_pipe)
+    hem.sdl.Sdl.draw(mp, 3, 1, 0, 0)
+    hem.sdl.Sdl.end_pass(mp)
+
+    r.fill(cmd, r.ao_pipe, r.ao, hem.sdl.DONT_CARE, [r.exact(r.dist), r.tex(r.surf)])
+    r.fill(cmd, r.air_pipe, r.air, hem.sdl.DONT_CARE, [r.exact(r.dist), hem.sdl.TexSampler { texture: r.shadow.tex, sampler: r.compare }])
+    r.fill(cmd, r.blend_pipe, r.full, hem.sdl.DONT_CARE, [r.tex(r.hdr), r.tex(r.surf), r.exact(r.dist), r.tex(r.ao), r.tex(r.air)])
+    if glow.1 > 0 {
+        let gp = hem.sdl.Sdl.begin_pass(cmd, [hem.sdl.ColorTarget { texture: r.full.tex, load: hem.sdl.LOAD }], 1, hem.sdl.DepthTarget { texture: r.depth.tex, load: hem.sdl.LOAD })
+        hem.sdl.Sdl.bind_pipeline(gp, r.glow_pipe)
+        hem.sdl.Sdl.bind_vs_buffers(gp, 0, [r.kit, r.insts.buf], 2)
+        hem.sdl.Sdl.push_vs_u32(cmd, 1, [glow.0, 0, 0, 0], 16)
+        hem.sdl.Sdl.draw(gp, r.kit_at[hem.draw.QUAD].1, glow.1, r.kit_at[hem.draw.QUAD].0, 0)
+        hem.sdl.Sdl.end_pass(gp)
+    }
+    // bloom: down through the halves, then back up adding each to the next
+    for i in 0..LEVELS {
+        hem.sdl.Sdl.push_fs(cmd, 0, [if i == 0 { 1.0f32 } else { 0.0 }, 0.0, 0.0, 0.0], 16)
+        r.fill(cmd, r.down_pipe, r.bloom[i], hem.sdl.DONT_CARE, [r.tex(if i == 0 { r.full } else { r.bloom[i - 1] })])
+    }
+    for k in 1..LEVELS {
+        let i = LEVELS - k
+        r.fill(cmd, r.up_pipe, r.bloom[i - 1], hem.sdl.LOAD, [r.tex(r.bloom[i])])
+    }
+    let look: [f32; 8] = [w.to_f32(), h.to_f32(), v.time, v.punch, v.hurt, v.desat, v.fade, v.blood]
+    if v.ink == 0 {
+        hem.sdl.Sdl.push_fs(cmd, 0, look, 32)
+        r.fill(cmd, r.post_pipe, r.ldr, hem.sdl.DONT_CARE, [r.tex(r.full), r.tex(r.bloom[0])])
+    } else {
+        hem.sdl.Sdl.push_fs(cmd, 0, u, ub)
+        hem.sdl.Sdl.push_fs(cmd, 1, look, 32)
+        r.fill(cmd, r.ink_pipe, r.ldr, hem.sdl.DONT_CARE, [r.tex(r.full), r.tex(r.bloom[0]), r.exact(r.surf), r.exact(r.dist), r.exact(r.hdr)])
+    }
+
+    let op = hem.sdl.Sdl.begin_pass_nodepth(cmd, [hem.sdl.ColorTarget { texture: out, a: 1.0 }], 1, 0)
+    hem.sdl.Sdl.bind_pipeline(op, r.smooth_pipe)
+    hem.sdl.Sdl.bind_fs_samplers(op, 0, [r.tex(r.ldr)], 1)
+    hem.sdl.Sdl.draw(op, 3, 1, 0, 0)
+    let count = std.num.min((ui.len() / 16).to_u32(), MAX_QUADS)
+    if count > 0 {
+        hem.sdl.Sdl.bind_pipeline(op, r.ui_pipe)
+        hem.sdl.Sdl.bind_vs_buffers(op, 0, [r.quads.buf], 1)
+        hem.sdl.Sdl.bind_fs_samplers(op, 0, [hem.sdl.TexSampler { texture: r.font, sampler: r.linear }], 1)
+        hem.sdl.Sdl.push_vs(cmd, 0, [sw.to_f32(), sh.to_f32(), 0.0, 0.0], 16)
+        hem.sdl.Sdl.draw(op, count * 6, 1, 0, 0)
+    }
+    hem.sdl.Sdl.end_pass(op)
+}
+
+/// What a draw is, then its tint and `[emissive, flash, world surface, rim]`.
+priv fn draw_u(first: u32, shadow: bool, how: u32, bone: u32, alpha: f32, p: [f32; 4]) -> [u32; 12] {
+    let one = 1.0f32.to_bits()
+    [first, if shadow { 1u32 } else { 0 }, how, bone, one, one, one, alpha.to_bits(), p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), p[3].to_bits()]
+}
+
+/// Everything with a surface, for the shadow map or the eye.
+priv fn Renderer.solids(r: Renderer, cmd: u64, pass: u64, draws: [(u32, u32)], s: hem.draw.Scene, shadow: bool) needs { hem.sdl.Sdl } {
+    hem.sdl.Sdl.bind_index(pass, hem.sdl.BufferBinding { buffer: r.index }, 1)
+    hem.sdl.Sdl.bind_vs_buffers(pass, 0, [r.verts, r.insts.buf, r.bones.buf], 3)
+    for k in s.skins {
+        hem.sdl.Sdl.push_vs_u32(cmd, 1, draw_u(0, shadow, 2, k.bone, k.alpha, [0.0, k.flash, 0.0, k.rim]), 48)
+        hem.sdl.Sdl.draw_indexed(pass, r.parts[k.mesh].n, 1, r.parts[k.mesh].first, 0, 0)
+    }
+    // the far city is too distant to throw a shadow here
+    for i in 4..(if shadow { 5u64 } else { 6 }) {
+        hem.sdl.Sdl.push_vs_u32(cmd, 1, draw_u(0, shadow, 0, 0, 1.0, [0.0, 0.0, 1.0, 0.0]), 48)
+        hem.sdl.Sdl.draw_indexed(pass, r.parts[i].n, 1, r.parts[i].first, 0, 0)
+    }
+    if s.cloth.len() > 0 {
+        hem.sdl.Sdl.bind_vs_buffers(pass, 0, [r.cloth.buf, r.insts.buf, r.bones.buf], 3)
+        hem.sdl.Sdl.push_vs_u32(cmd, 1, draw_u(0, shadow, 3, 0, 1.0, [0.0, 0.0, 0.0, 1.0]), 48)
+        hem.sdl.Sdl.draw(pass, std.num.min((s.cloth.len() / 16).to_u32(), MAX_CLOTH), 1, 0, 0)
+    }
+    hem.sdl.Sdl.bind_vs_buffers(pass, 0, [r.kit, r.insts.buf, r.bones.buf], 3)
+    for i in 0..draws.len() {
+        let (first, n) = draws[i]
+        if n == 0 { continue }
+        hem.sdl.Sdl.push_vs_u32(cmd, 1, draw_u(first, shadow, 1, 0, 1.0, [0.0, 0.0, 0.0, 0.0]), 48)
+        hem.sdl.Sdl.draw(pass, r.kit_at[i].1, n, r.kit_at[i].0, 0)
+    }
+}

@@ -1,0 +1,173 @@
+/// Plays the game one move at a time, seeing only the screen and hearing only captions.
+/// `HELP` below says how.
+namespace hem.play
+
+const HELP: str = """
+Play the game one move at a time, seeing only the screen and hearing only captions.
+
+  blood run hem.play.main -- NAME start             begin a new session
+  blood run hem.play.main -- NAME "ACTION; ACTION"  do something, then look at what happened
+
+Actions, separated by `;`:
+  wait 0.5            do nothing for half a second
+  move F 0.8          walk (F B L R, or FL FR BL BR) for 0.8 seconds, relative to the view
+  run F 1.2           the same, running
+  look L 40           turn the view 40 degrees (L R U D)
+  strike | heavy | dodge | transform | gun | heal | lock | use     press the button once
+  charge 0.6          hold heavy for 0.6 seconds, then let go
+  dodge L             dodge that way (F B L R ...); works for strike, heavy and gun too
+
+The game stands still while you think. Each command starts after a 0.2 s reaction delay, like a
+human's, so what you saw at the end of the last picture has moved on a little.
+Writes a strip of evenly spaced moments (left to right, top to bottom) and one large final frame.
+Build the game first, with tools/start.blood.
+"""
+
+/// One line of an input log: how long, which buttons, the stick, and how far the view turns each tick.
+struct Beat { ticks: u64, held: u64 = 0, x: f64 = 0.0, y: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        play()?
+        0
+    } catch { hem.shell.Stop { why } => { std.sys.Stdio.eprintln(why); 1 } }
+}
+
+priv fn play() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { hem.shell.Stop } {
+    let args = std.os.args()
+    if args.len() != 2 { fail hem.shell.stop(HELP) }
+    hem.shell.at_home()?
+    let text = args[1].clone()
+    let dir = "out/play/${args[0]}"
+    let log = "$dir/input.log"
+    // each session keeps the build it started with, so later builds can't change it mid-test
+    let exe = if std.os.target() is .Windows { "$dir/game.exe" } else { "$dir/game" }
+    hem.shell.folder(dir)?
+    let from: u64 = 0
+    if text == "start" {
+        hem.shell.copy(if std.os.target() is .Windows { "build/hemorrhage.exe" } else { "build/hemorrhage" }, exe)?
+        hem.shell.write(log, "60 0 0 0 0 0\n")?
+    } else {
+        let was = hem.shell.read(log)?
+        from = length(was)?
+        let beats = try { beats_of(text)? } catch { _ => fail hem.shell.stop("could not understand: $text\n$HELP") }
+        for b in beats { was.push("${b.ticks} ${b.held} ${b.x} ${b.y} ${b.dx} ${b.dy}\n") }
+        hem.shell.write(log, was)?
+    }
+    let to = length(hem.shell.read(log)?)?
+    let n = std.num.clamp((to - from) / 14, 1, 9)
+    let at: Vec<str> = []
+    for i in 1..=n { at.push("${from + ((to - from) * i * 2 + n) / (n * 2)}") }
+    let heard = hem.shell.run(exe, ["--replay", log.clone(), "$dir/strip.png", "720", "450", "3", std.text.join(at, ","), "$from"])?
+    let _ = hem.shell.run(exe, ["--replay", log, "$dir/now.png", "1280", "800", "1", "$to", "$to"])?
+    say("time ${tenths(to, 120)}s; strip of $n moments, ${tenths(to - from, 120 * n)}s apart")
+    say(std.text.trim(heard))
+    say("$dir/strip.png")
+    say("$dir/now.png")
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("$line\n")? } catch { _ => {} } }
+
+/// `a / b` to two places.
+priv fn tenths(a: u64, b: u64) -> str {
+    let h = (a * 200 + b) / (b * 2)
+    "${h / 100}.${h / 10 % 10}${h % 10}"
+}
+
+/// How many ticks a log lasts.
+priv fn length(log: str) -> u64 fails { hem.shell.Stop } {
+    let n: u64 = 0
+    for l in log.lines() {
+        if !l.is_empty() { n += std.num.parse_u64(l.split(" ")[0]) ?? fail hem.shell.stop("the session's input log is damaged") }
+    }
+    n
+}
+
+priv fn button(name: str) -> Option<u64> {
+    match name {
+        "strike" => .Some(1)
+        "heavy" => .Some(2)
+        "dodge" => .Some(4)
+        "transform" => .Some(8)
+        "gun" => .Some(16)
+        "heal" => .Some(32)
+        "lock" => .Some(64)
+        "use" => .Some(128)
+        "run" => .Some(256)
+        _ => .None
+    }
+}
+/// The same word in small letters.
+priv fn cased(word: str) -> str {
+    let b = std.bytes.of_str(word)
+    for i in 0..b.len() { b[i] = std.text.ascii_lower(b[i]) }
+    std.text.from_utf8(b) ?? word.clone()
+}
+/// A direction as the stick would give it.
+priv fn stick(name: str) -> (f64, f64) fails { NotFound } {
+    match cased(name) {
+        "f" => (0.0, 1.0)
+        "b" => (0.0, -1.0)
+        "l" => (-1.0, 0.0)
+        "r" => (1.0, 0.0)
+        "fl" => (-0.7, 0.7)
+        "fr" => (0.7, 0.7)
+        "bl" => (-0.7, -0.7)
+        "br" => (0.7, -0.7)
+        _ => fail std.NotFound {}
+    }
+}
+priv fn ticks(secs: str) -> u64 fails { std.Malformed } {
+    std.num.clamp((std.f64.max(0.0, std.num.parse_f64(secs)?) * 120.0 + 0.5).to_u64(), 1, 1200)
+}
+
+/// Turns the words into input. It starts with the reaction delay.
+fn beats_of(text: str) -> Vec<Beat> fails { NotFound, std.Malformed } {
+    let out = [Beat { ticks: 24 }]
+    for part in text.split(";") {
+        let w = std.text.split_whitespace(part)
+        if w.is_empty() { continue }
+        let verb = cased(w[0])
+        match verb.clone() {
+            "wait" => { out.push(Beat { ticks: ticks(w.get(1)?)? }) }
+            "move" | "run" => {
+                let (x, y) = stick(w.get(1)?)?
+                out.push(Beat { ticks: ticks(w.get(2)?)?, held: if verb == "run" { 256 } else { 0 }, x, y })
+            }
+            "look" => {
+                let rad = std.num.parse_f64(w.get(2)?)? * 3.14159 / 180.0
+                let n = std.num.max(6, (std.f64.abs(rad) * 24.0 + 0.5).to_u64())
+                let step = rad / n.to_f64()
+                let (dx, dy): (f64, f64) = match cased(w.get(1)?) {
+                    "l" => (-step, 0.0)
+                    "r" => (step, 0.0)
+                    "u" => (0.0, -step)
+                    "d" => (0.0, step)
+                    _ => fail std.NotFound {}
+                }
+                out.push(Beat { ticks: n, dx, dy })
+            }
+            "charge" => {
+                out.push(Beat { ticks: ticks(w.get(1)?)? + 40, held: 2 })
+                out.push(Beat { ticks: 12 })
+            }
+            other => {
+                let .Some(held) = button(other) else { fail std.NotFound {} }
+                let (x, y): (f64, f64) = if w.len() > 1 { stick(w[1])? } else { (0.0, 0.0) }
+                out.push(Beat { ticks: 6, held, x, y })
+                out.push(Beat { ticks: 6, x, y })
+            }
+        }
+    }
+    out
+}
+
+test "words become input" {
+    let b = beats_of("run FL 0.5; look L 90; dodge B; charge 0.6")?
+    assert b.len() == 7
+    assert b[1].ticks == 60 && b[1].held == 256 && b[1].x == -0.7
+    assert b[2].ticks == 38 && b[2].dx < 0.0
+    assert b[3].held == 4 && b[3].y == -1.0
+    assert b[5].ticks == 112 && b[5].held == 2
+    assert (try { beats_of("jump")?; false } catch { _ => true })
+}

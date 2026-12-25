@@ -1,0 +1,318 @@
+/// Blood, sparks, smoke and weapon arcs. Runs beside the simulation and never feeds back into it.
+namespace hem.fx
+
+@derive(Copy)
+struct Bit { pos: math.Vec3, vel: math.Vec3, life: f32, span: f32, size: f32, kind: u32, c: hem.draw.Col }
+@derive(Copy)
+struct Slice { a0: math.Vec3, a1: math.Vec3, b0: math.Vec3, b1: math.Vec3, age: f32, life: f32, c: hem.draw.Col, power: f32 }
+/// A pistol shot, from the muzzle to where it went.
+@derive(Copy)
+struct Shot { a: math.Vec3, b: math.Vec3, seed: f32, hit: bool, age: f32 = 0.0 }
+@derive(Copy)
+struct Stain { pos: math.Vec3, size: f32, turn: f32 }
+@derive(Copy)
+pub struct Flash { pub pos: math.Vec3, pub c: hem.draw.Col, pub range: f32, pub life: f32, pub span: f32 }
+
+const BLOOD: u32 = 0
+const SPARK: u32 = 1
+const STAR: u32 = 2
+const PUFF: u32 = 3
+const EMBER: u32 = 4
+const BURST: u32 = 5
+/// Pieces each tick of a swing is cut into, so a fast one is still round.
+const CUTS: u64 = 4
+/// How long a muzzle flash and a bullet's line last.
+const FLASH: f32 = 0.075
+const TRACE: f32 = 0.12
+
+pub struct Fx {
+    bits: Vec<Bit>
+    slices: Vec<Slice>
+    shots: Vec<Shot>
+    stains: Vec<Stain>
+    stain_at: u64 = 0
+    pub hero: u32 = 0
+    pub flashes: Vec<Flash>
+    /// Last weapon edge per body, for the next arc slice.
+    last: Vec<(bool, math.Vec3, math.Vec3)>
+    rng: u64 = 88172645463325252
+}
+
+pub fn Fx.new() -> Fx { Fx { bits: [], slices: [], shots: [], stains: [], flashes: [], last: Vec.filled(33, (false, math.Vec3.ZERO, math.Vec3.ZERO)) } }
+
+priv fn Fx.r(mut f: Fx) -> f32 {
+    let x = f.rng
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    f.rng = x
+    (x >> 40).to_f32() / 16777216.0
+}
+/// -1..1
+priv fn Fx.s(mut f: Fx) -> f32 { f.r() * 2.0 - 1.0 }
+priv fn Fx.vec(mut f: Fx, k: f32) -> math.Vec3 {
+    let x = f.s()
+    let y = f.s()
+    let z = f.s()
+    math.Vec3.new(x * k, y * k, z * k)
+}
+
+/// `n` droplets thrown along `dir`.
+priv fn Fx.gush(mut f: Fx, at: math.Vec3, dir: math.Vec3, n: u64, speed: f32) {
+    for _ in 0..n {
+        if f.bits.len() > 900 { return }
+        let k = 0.25 + 0.95 * f.r()
+        let v = dir.scale(speed * k).add(f.vec(speed * 0.30)).add(math.Vec3.new(0.0, 1.0 + 1.4 * f.r(), 0.0))
+        let size = 0.012 + 0.030 * f.r() * f.r()
+        let jit = f.vec(0.06)
+        f.bits.push(Bit { pos: at.add(jit), vel: v, life: 1.6, span: 1.6, size, kind: BLOOD, c: hem.draw.rgb(0.42, 0.010, 0.018) })
+    }
+}
+priv fn Fx.sparks(mut f: Fx, at: math.Vec3, dir: math.Vec3, n: u64, speed: f32, c: hem.draw.Col) {
+    for _ in 0..n {
+        let span = 0.18 + 0.34 * f.r()
+        let v = dir.scale(speed * (0.3 + f.r())).add(f.vec(speed * 0.6))
+        f.bits.push(Bit { pos: at, vel: v, life: span, span, size: 0.018, kind: SPARK, c })
+    }
+}
+priv fn Fx.star(mut f: Fx, at: math.Vec3, size: f32, span: f32, c: hem.draw.Col) {
+    f.bits.push(Bit { pos: at, vel: math.Vec3.ZERO, life: span, span, size, kind: STAR, c })
+}
+/// A drawn impact: jagged rays about the blow. Its colour carries only a seed.
+priv fn Fx.burst(mut f: Fx, at: math.Vec3, size: f32, span: f32) {
+    if f.hero == 0 { return }
+    let seed = f.r() * 50.0
+    f.bits.push(Bit { pos: at, vel: math.Vec3.new(seed, 0.0, 0.0), life: span, span, size, kind: BURST, c: hem.draw.rgb(1.0, 0.30, 0.16) })
+}
+priv fn Fx.puff(mut f: Fx, at: math.Vec3, n: u64, spread: f32, size: f32, c: hem.draw.Col) {
+    for _ in 0..n {
+        let span = 0.4 + 0.5 * f.r()
+        let v = f.vec(spread)
+        f.bits.push(Bit { pos: at, vel: v, life: span, span, size, kind: PUFF, c })
+    }
+}
+priv fn Fx.light(mut f: Fx, pos: math.Vec3, c: hem.draw.Col, range: f32, span: f32) { f.flashes.push(Flash { pos, c, range, life: span, span }) }
+
+pub fn Fx.step(mut f: Fx, w: hem.sim.World) {
+    let dt = hem.sim.DT
+    let up = math.Vec3.new(0.0, 1.0, 0.0)
+    let amber = hem.draw.rgb(1.0, 0.62, 0.25)
+    for e in w.events {
+        match e.kind {
+            .Hit => {
+                f.gush(e.pos, e.dir.scale(0.8), (13.0 * e.amt).to_u64() + 3, 4.6)
+                f.star(e.pos, 0.85, 0.09, hem.draw.rgb(1.0, 0.75, 0.55))
+                f.burst(e.pos, 1.5, 0.10)
+            }
+            .HitHeavy => {
+                f.gush(e.pos, e.dir, 34, 6.4)
+                f.star(e.pos, 1.5, 0.12, hem.draw.rgb(1.0, 0.70, 0.50))
+                f.burst(e.pos, 2.6, 0.14)
+                f.light(e.pos, hem.draw.rgb(1.6, 0.7, 0.4), 5.0, 0.14)
+            }
+            .Shrug => { f.sparks(e.pos, e.dir.scale(-0.6).add(up.scale(0.5)), 12, 3.6, amber) }
+            .Hurt | .HurtHeavy => { f.gush(e.pos, e.dir, 16, 4.0) }
+            .Die => { f.gush(e.pos, e.dir, 44, 4.5) }
+            .Parry => {
+                f.sparks(e.pos, e.dir.add(up.scale(0.4)), 38, 6.5, amber)
+                f.star(e.pos, 3.2, 0.26, hem.draw.rgb(1.0, 0.86, 0.62))
+                f.light(e.pos, hem.draw.rgb(6.0, 4.2, 2.2), 9.0, 0.28)
+            }
+            .Shot => {
+                // out of the barrel, wherever the hand has it, and straight to where the bullet went
+                let g = hero_body(w, f.hero).bones()[hem.pose.OFFHAND]
+                let tip = g.o.add(g.y.scale(0.39))
+                f.shots.push(Shot { a: tip, b: e.pos, seed: f.r() * 50.0, hit: e.amt > 0.5 })
+                f.sparks(tip, e.dir, 12, 9.0, amber)
+                f.puff(tip.add(e.dir.scale(0.2)), 5, 0.6, 0.30, hem.draw.rgb(0.20, 0.19, 0.20))
+                f.light(tip, hem.draw.rgb(1.5, 0.9, 0.4), 4.5, 0.06)
+                if e.amt > 0.5 {
+                    f.sparks(e.pos, e.dir.scale(-0.5).add(up.scale(0.3)), 12, 4.0, amber)
+                    f.puff(e.pos.sub(e.dir.scale(0.1)), 4, 0.5, 0.28, hem.draw.rgb(0.20, 0.19, 0.20))
+                    f.star(e.pos.sub(e.dir.scale(0.05)), 0.6, 0.07, amber)
+                }
+            }
+            .Gore => { f.gush(e.pos, e.dir.scale(-0.3).add(up.scale(0.3)), 26, 3.0) }
+            .GoreOut => {
+                f.gush(e.pos, e.dir.scale(0.9).add(up.scale(0.35)), 130, 7.0)
+                f.light(e.pos, hem.draw.rgb(3.0, 0.4, 0.3), 6.0, 0.4)
+            }
+            .FoeDie => { f.gush(e.pos, e.dir, 40, 5.0) }
+            .Glint => {
+                let (_, tip) = hem.draw.edge(foe_body(w.foes[e.foe]))
+                f.star(tip, 1.7, 0.30, hem.draw.rgb(1.0, 0.20, 0.14))
+                f.light(tip, hem.draw.rgb(3.2, 0.5, 0.3), 4.0, 0.30)
+            }
+            .Charged => {
+                let (_, tip) = hem.draw.edge(hero_body(w, f.hero))
+                f.star(tip, 1.5, 0.24, hem.draw.rgb(0.75, 0.85, 1.0))
+                f.light(tip, hem.draw.rgb(1.6, 2.0, 3.0), 4.0, 0.24)
+            }
+            .Heal => {
+                f.puff(e.pos, 9, 0.7, 0.30, hem.draw.rgb(0.40, 0.03, 0.04))
+                f.light(e.pos, hem.draw.rgb(2.2, 0.3, 0.3), 4.0, 0.5)
+            }
+            .Rally => { f.puff(e.pos.add(up.scale(1.1)), 4, 0.6, 0.24, hem.draw.rgb(0.45, 0.08, 0.05)) }
+            .Transform => { f.sparks(e.pos.add(up.scale(1.2)), up, 8, 3.0, amber) }
+            .Lantern | .Respawn => {
+                f.puff(e.pos.add(up.scale(1.4)), 14, 1.2, 0.6, hem.draw.rgb(0.10, 0.16, 0.34))
+                f.light(e.pos.add(up.scale(1.4)), hem.draw.rgb(1.2, 1.8, 4.0), 9.0, 0.9)
+            }
+            .Dodge => { f.puff(e.pos.add(up.scale(0.12)), 4, 0.5, 0.45, hem.draw.rgb(0.045, 0.045, 0.055)) }
+            _ => {}
+        }
+    }
+    let i: u64 = 0
+    while i < f.bits.len() {
+        let b = f.bits[i]
+        b.life -= dt
+        if b.kind == BLOOD || b.kind == SPARK { b.vel = b.vel.add(math.Vec3.new(0.0, if b.kind == BLOOD { -13.0 } else { -7.0 } * dt, 0.0)) }
+        if b.kind == PUFF { b.vel = b.vel.scale(0.97).add(up.scale(0.35 * dt)) }
+        if b.kind != BURST { b.pos = b.pos.add(b.vel.scale(dt)) }
+        if b.kind == BLOOD && b.vel.y < 0.0 {
+            let g = w.level.ground(b.pos.x, b.pos.z, b.pos.y + 0.2) ?? -100.0
+            if b.pos.y <= g {
+                b.life = 0.0
+                if b.size > 0.014 {
+                    let st = Stain { pos: math.Vec3.new(b.pos.x, g + 0.004, b.pos.z), size: b.size * (2.4 + 3.0 * f.r()), turn: f.r() * 6.28 }
+                    if f.stains.len() < 420 { f.stains.push(st) } else {
+                        f.stains[f.stain_at] = st
+                        f.stain_at = (f.stain_at + 1) % 420
+                    }
+                }
+            }
+        }
+        if b.life <= 0.0 {
+            drop_at(mut f.bits, i)
+        } else {
+            f.bits[i] = b
+            i += 1
+        }
+    }
+    let j: u64 = 0
+    while j < f.flashes.len() {
+        f.flashes[j].life -= dt
+        if f.flashes[j].life <= 0.0 { drop_at(mut f.flashes, j) } else { j += 1 }
+    }
+    let n: u64 = 0
+    while n < f.shots.len() {
+        f.shots[n].age += dt
+        if f.shots[n].age >= TRACE { drop_at(mut f.shots, n) } else { n += 1 }
+    }
+    n = 0
+    while n < f.slices.len() {
+        f.slices[n].age += dt
+        if f.slices[n].age >= f.slices[n].life { drop_at(mut f.slices, n) } else { n += 1 }
+    }
+    if w.stop > 0.0 { return }
+    let m = hem.sim.player_move(w.p.move_id)
+    let live = w.p.state == .Attack && w.p.t > m.wind - 0.05 && w.p.t < m.wind + m.act + 0.03
+    let long = w.p.fold > 0.5
+    f.arc(0, live, hero_body(w, f.hero), hem.draw.rgb(1.0, 0.30, 0.26), if long { 1.5 } else { 1.2 }, 0.16)
+    for k in 0..std.num.min(w.foes.len(), 32) {
+        let e = w.foes[k]
+        let em = hem.sim.foe_move(e.move_id)
+        let on = e.state == .Attack && e.t > em.wind - 0.05 && e.t < em.wind + em.act + 0.02
+        f.arc(k + 1, on, foe_body(e), hem.draw.rgb(1.0, 0.42, 0.28), 0.65, 0.12)
+    }
+}
+
+priv fn Fx.arc(mut f: Fx, slot: u64, live: bool, b: hem.draw.Body, c: hem.draw.Col, power: f32, life: f32) {
+    if !live {
+        f.last[slot] = (false, math.Vec3.ZERO, math.Vec3.ZERO)
+        return
+    }
+    let (a, t) = hem.draw.edge(b)
+    let (was, a0, t0) = f.last[slot]
+    if was {
+        let mid = b.pos.add(math.Vec3.new(0.0, 1.2, 0.0))
+        let p = a0
+        let q = t0
+        for i in 1..(CUTS + 1) {
+            let u = i.to_f32() / CUTS.to_f32()
+            let p1 = swing(mid, a0, a, u)
+            let q1 = swing(mid, t0, t, u)
+            f.slices.push(Slice { a0: p, a1: q, b0: p1, b1: q1, age: hem.sim.DT * (1.0 - u), life, c, power })
+            p = p1
+            q = q1
+        }
+    }
+    f.last[slot] = (true, a, t)
+}
+
+/// From `a` to `b` round `mid` instead of straight across.
+priv fn swing(mid: math.Vec3, a: math.Vec3, b: math.Vec3, u: f32) -> math.Vec3 {
+    let x = a.sub(mid)
+    let y = b.sub(mid)
+    let r = x.length() * (1.0 - u) + y.length() * u
+    mid.add(x.scale(1.0 - u).add(y.scale(u)).normalize_or_zero().scale(r))
+}
+
+pub fn hero_body(w: hem.sim.World, hero: u32) -> hem.draw.Body {
+    let hot: f32 = if w.p.state == .Attack { w.p.charge } else { 0.0 }
+    hem.draw.Body { hero, arm: w.p.arm, key: w.p.anim.cur, pos: w.p.pos, yaw: w.p.yaw, fold: w.p.fold, flash: w.p.flash, hot }
+}
+pub fn foe_body(e: hem.sim.Foe) -> hem.draw.Body {
+    let m = hem.sim.foe_move(e.move_id)
+    let ripe = e.state == .Attack && e.t > m.parry - 0.14 && e.t < m.wind
+    let sink: f32 = if e.state == .Dead { std.f32.max(0.0, e.t - 5.0) * 0.25 } else { 0.0 }
+    hem.draw.Body { key: e.anim.cur, pos: e.pos, yaw: e.yaw, flash: e.flash, kind: 1, sink, hot: if e.state == .Dead { -1.0 } else if ripe { 1.0 } else { 0.0 } }
+}
+
+pub fn Fx.draw(f: Fx, mut s: hem.draw.Scene) {
+    let red = hem.draw.rgb(0.22, 0.006, 0.010)
+    for d in f.stains {
+        let c = std.f32.cos(d.turn)
+        let n = std.f32.sin(d.turn)
+        s.solid_at(hem.draw.BALL, d.pos, math.Vec3.new(c * d.size, 0.0, n * d.size), math.Vec3.new(0.0, 0.004, 0.0), math.Vec3.new(-n * d.size * 0.7, 0.0, c * d.size * 0.7), red, [0.0, 0.0, 21.0, 0.0])
+    }
+    for b in f.bits {
+        let k = b.life / b.span
+        if b.kind == BLOOD {
+            let sp = b.vel.length()
+            let y = if sp > 0.01 { b.vel.scale(1.0 / sp) } else { math.Vec3.new(0.0, 1.0, 0.0) }
+            let x = y.cross(s.cam_f).normalize_or_zero()
+            let z = x.cross(y)
+            s.solid_at(hem.draw.BALL, b.pos, x.scale(b.size * 0.62), y.scale(b.size * 0.8 + sp * 0.013), z.scale(b.size * 0.62), b.c, [0.03, 0.0, 21.0, 0.0])
+        } else if b.kind == SPARK {
+            let half = b.vel.scale(0.012)
+            let side = b.vel.cross(s.cam_f).normalize_or_zero().scale(b.size)
+            s.ribbon(b.pos.sub(half).sub(side), b.pos.sub(half).add(side), b.pos.add(half).sub(side), b.pos.add(half).add(side), b.c, 6.0 * k, 0.4, 1.0)
+        } else if b.kind == STAR {
+            let z = b.size * (0.5 + 0.5 * k)
+            s.flare(b.pos, z, z * 0.10, 0.30, b.c, 7.0 * k)
+            s.flare(b.pos, z * 0.10, z, 0.30, b.c, 7.0 * k)
+            s.flare(b.pos, z * 0.6, z * 0.6, 0.0, b.c, 1.6 * k)
+        } else if b.kind == BURST {
+            s.burst(b.pos, b.size * (1.15 - 0.35 * k), b.vel.x, b.c, 5.0 * std.f32.sqrt(k))
+        } else {
+            let z = b.size * (1.6 - 0.8 * k)
+            s.flare(b.pos, z, z, 0.0, b.c, 1.2 * k)
+        }
+    }
+    for g in f.shots {
+        let d = g.b.sub(g.a)
+        let way = d.normalize_or_zero()
+        // the flash is gone in four frames; the line runs out after the bullet, thinning as it goes
+        let k = 1.0 - g.age / FLASH
+        if k > 0.0 {
+            s.fire(g.a, g.a.add(way.scale(0.55 + 0.75 * k)), 0.16 + 0.24 * k, true, g.seed)
+            s.blaze(g.a.add(way.scale(0.06)), 0.40 + 0.75 * k, g.seed)
+        }
+        let u = g.age / TRACE
+        s.fire(g.a.add(d.scale(u * u)), g.b, 0.050 * (1.0 - 0.6 * u), false, 0.0)
+        if g.hit && k > 0.0 { s.blaze(g.b.sub(way.scale(0.08)), 0.35 + 0.55 * k, g.seed + 3.0) }
+    }
+    for t in f.slices {
+        let k = 1.0 - t.age / t.life
+        let older = std.f32.max(0.0, 1.0 - (t.age + hem.sim.DT / CUTS.to_f32()) / t.life)
+        s.ribbon(t.a0, t.a1, t.b0, t.b1, t.c, t.power, older * older, k * k)
+    }
+}
+
+/// Removes item `i` by moving the last one into its place.
+priv fn drop_at<T: Copy>(mut v: Vec<T>, i: u64) {
+    let last = v.len() - 1
+    v.swap(i, last)
+    v.truncate(last)
+}

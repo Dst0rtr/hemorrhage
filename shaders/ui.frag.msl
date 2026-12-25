@@ -1,0 +1,47 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 o_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 i_uv [[user(locn0)]];
+    float4 i_col [[user(locn1)]];
+    float4 i_param [[user(locn2)]];
+    float4 i_local [[user(locn3)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> font [[texture(0)]], sampler fontSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float a;
+    if (in.i_param.x == 1.0)
+    {
+        float d = (font.sample(fontSmplr, in.i_uv).x - 0.5) + in.i_param.z;
+        float w = fast::max(fwidth(d), 9.9999997473787516355514526367188e-05) * (0.75 + in.i_param.y);
+        a = smoothstep(-w, w, d);
+    }
+    else
+    {
+        float r = in.i_param.y;
+        float2 q = (abs(in.i_local.xy) - in.i_local.zw) + float2(r);
+        float d_1 = (length(fast::max(q, float2(0.0))) + fast::min(fast::max(q.x, q.y), 0.0)) - r;
+        if (in.i_param.x == 2.0)
+        {
+            d_1 = abs(d_1 + in.i_param.z) - in.i_param.z;
+        }
+        a = 1.0 - smoothstep(-0.75, 0.75, d_1);
+        if (in.i_param.x == 3.0)
+        {
+            a = powr(fast::clamp(1.0 - length(in.i_local.xy / in.i_local.zw), 0.0, 1.0), fast::max(in.i_param.y, 0.100000001490116119384765625));
+        }
+    }
+    out.o_color = float4(in.i_col.xyz, in.i_col.w * a);
+    return out;
+}
+

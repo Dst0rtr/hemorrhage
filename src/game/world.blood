@@ -1,0 +1,192 @@
+/// One tick of the world, plus the camera and lock-on.
+namespace hem.sim
+
+pub fn World.new(move level: Level) -> World {
+    let foes = level.foes.clone()
+    let at = level.spawn
+    World {
+        p: Player { pos: at, vel: math.Vec3.ZERO, dodge_dir: math.Vec3.ZERO, yaw: level.spawn_yaw, anim: hem.pose.Anim.new() }
+        foes
+        cam: Cam { focus: at.add(math.Vec3.new(0.0, 1.45, 0.0)), kick: math.Vec3.ZERO, yaw: level.spawn_yaw }
+        level
+        events: []
+    }
+}
+
+/// Advances 1/120 s. `events` holds only what happened in this tick.
+pub fn World.step(mut w: World, inp: Input) {
+    w.events.clear()
+    w.tick += 1
+    w.time += DT
+    w.buffer(inp)
+    if w.stop > 0.0 {
+        w.stop -= DT
+        w.step_cam(inp, 0.25)
+        return
+    }
+    w.step_player(inp)
+    for i in 0..w.foes.len() { w.step_foe(i) }
+    w.separate()
+    w.pose_player()
+    for i in 0..w.foes.len() { w.pose_foe(i) }
+    w.step_cam(inp, 1.0)
+    let dying = w.p.state == .Dead && w.p.t > DEAD_T - 0.45
+    let resting = w.p.state == .Rest && w.p.t > 0.45 && w.p.t < 0.80
+    w.fade = approach(w.fade, if dying || resting { 1.0 } else { 0.0 }, DT * 2.6)
+    if !w.cleared && w.foes.len() > 0 {
+        let left: u64 = 0
+        for f in w.foes { if f.state != .Dead { left += 1 } }
+        if left == 0 {
+            w.cleared = true
+            w.emit(.Clear, w.p.pos, math.Vec3.ZERO, 1.0)
+        }
+    }
+}
+
+// ---- lock-on ----
+/// The best foe to lock, preferring the centre of the view. `side` limits it to one side of the
+/// current target.
+priv fn World.pick_lock(w: World, skip: u64, side: f32, far: f32) -> u64 {
+    let best: u64 = 0
+    let score: f32 = 1000.0
+    let ref_yaw = w.cam.yaw
+    if skip != 0 { ref_yaw = yaw_of(w.foes[skip - 1].pos.sub(w.p.pos)) }
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        if f.state == .Dead || i + 1 == skip { continue }
+        let d = flat(f.pos.sub(w.p.pos))
+        let n = d.length()
+        if n > far { continue }
+        let off = wrap(yaw_of(d) - ref_yaw)
+        if side != 0.0 && off * side < 0.0 { continue }
+        if off.abs() > 1.4 && n > 5.0 { continue }
+        let up = math.Vec3.new(0.0, 1.5, 0.0)
+        if !w.level.sees(w.p.pos.add(up), f.pos.add(up)) { continue }
+        let s = off.abs() * 6.0 + n
+        if s < score {
+            score = s
+            best = i + 1
+        }
+    }
+    best
+}
+
+pub fn World.toggle_lock(mut w: World) {
+    if w.p.state == .Dead { return }
+    if w.p.lock != 0 {
+        w.p.lock = 0
+        return
+    }
+    w.p.lock = w.pick_lock(0, 0.0, 18.0)
+    // nothing to lock: swing the view behind the hunter instead
+    if w.p.lock == 0 { w.cam.yaw = w.p.yaw }
+}
+
+// ---- camera ----
+priv fn World.step_cam(mut w: World, inp: Input, k: f32) {
+    let c = w.cam
+    if w.p.lock != 0 {
+        let f = w.foes[w.p.lock - 1]
+        let far = flat(f.pos.sub(w.p.pos)).length()
+        if f.state == .Dead && f.t > 0.35 || far > 22.0 {
+            w.p.lock = 0
+            w.p.lock = w.pick_lock(0, 0.0, 9.0)
+        }
+    }
+    if w.p.lock != 0 {
+        w.p.flick = w.p.flick * 0.96 + inp.lx
+        w.p.flick_wait -= DT
+        if w.p.flick.abs() > 0.22 && w.p.flick_wait <= 0.0 {
+            // looking right turns yaw down
+            let to = w.pick_lock(w.p.lock, -std.f32.signum(w.p.flick), 14.0)
+            if to != 0 { w.p.lock = to }
+            w.p.flick = 0.0
+            w.p.flick_wait = 0.35
+        }
+        let d = flat(w.foes[w.p.lock - 1].pos.sub(w.p.pos))
+        let n = d.length()
+        if n > 0.4 { c.yaw = wrap(c.yaw + wrap(yaw_of(d) - c.yaw) * (1.0 - std.f32.exp(-6.0 * DT))) }
+        c.pitch = ease_to(c.pitch, 0.27 + 0.20 * std.f32.max(0.0, 1.0 - n / 5.0), 4.0)
+    } else {
+        w.p.flick = 0.0
+        c.yaw = wrap(c.yaw - inp.lx)
+        c.pitch = std.f32.max(-0.55, std.f32.min(1.15, c.pitch + inp.ly))
+        // drift round behind when walking across the view, so the stick alone can steer
+        if w.p.state == .Free && inp.lx == 0.0 { c.yaw = wrap(c.yaw - inp.mx * 0.55 * DT * std.f32.min(1.0, w.p.vel.length() / 3.0)) }
+    }
+    let aim = w.p.pos.add(math.Vec3.new(0.0, 1.45, 0.0))
+    let rate = (1.0 - std.f32.exp(-13.0 * DT)) * k
+    c.focus = c.focus.lerp(aim, rate)
+    // trailing behind is fine, but a hunter springing toward the eye must not pass under it
+    let ahead = c.focus.sub(aim).dot(fwd(c.yaw))
+    if ahead > 0.30 { c.focus = c.focus.sub(fwd(c.yaw).scale((ahead - 0.30) * 0.5)) }
+    let back = w.cam_dir(c).scale(-1.0)
+    let far: f32 = if w.p.state == .Visceral { 3.0 } else { 4.5 }
+    c.focus = w.outside(c.focus)
+    let left = right(c.yaw).scale(-1.0)
+    // stand less to the side when a corner would come between the eye and the hunter
+    let want: f32 = if w.p.state == .Visceral { 1.25 } else if w.p.lock != 0 { 0.82 } else { 0.30 }
+    let tries: u32 = 0
+    while tries < 4 && !w.open_view(c.focus, left.scale(want), back, far) {
+        want = if tries == 3 { 0.0 } else { want * 0.6 }
+        tries += 1
+    }
+    c.side = ease_to(c.side, want, if tries > 0 { 12.0 } else { 4.0 })
+    // the eye sits off to one side: find room for that first, then for the distance back
+    let room = std.f32.max(0.0, w.level.raycast(c.focus, left, c.side + 0.35) - 0.35)
+    c.side = std.f32.min(c.side, room)
+    let clear = std.f32.max(0.02, w.level.raycast(w.outside(c.focus.add(left.scale(c.side))), back, far + 0.28) - 0.28)
+    c.dist = if clear < c.dist { clear } else { ease_to(c.dist, std.f32.min(clear, far), 5.0) }
+    // up quickly, before the hunter slips under the eye; down gently
+    let high = if w.p.lock != 0 { std.f32.max(0.0, 2.4 - c.dist) * 0.62 } else { std.f32.max(0.0, 2.8 - c.dist) * 0.62 }
+    c.lift = ease_to(c.lift, high, if high > c.lift { 45.0 } else { 8.0 })
+    c.trauma = std.f32.max(0.0, c.trauma - 1.9 * DT)
+    c.kick = c.kick.scale(0.90)
+    let run = w.p.vel.length() > 5.0 && w.p.state == .Free
+    c.fov = ease_to(c.fov, if w.p.state == .Visceral { 0.82 } else if run { 1.06 } else { 0.98 }, 6.0)
+    w.cam = c
+}
+
+/// Whether an eye `off` to the side would see the hunter's whole width, once it has backed off.
+priv fn World.open_view(w: World, focus: math.Vec3, off: math.Vec3, back: math.Vec3, far: f32) -> bool {
+    let from = w.outside(focus.add(off))
+    let n = std.f32.max(0.02, w.level.raycast(from, back, far + 0.28) - 0.28)
+    let eye = from.add(back.scale(n))
+    let half = off.normalize_or_zero().scale(0.30)
+    w.level.sees(focus, eye) && w.level.sees(w.outside(focus.sub(half)), eye)
+}
+
+/// A view point moved out of any wall it has drifted into.
+priv fn World.outside(w: World, at: math.Vec3) -> math.Vec3 {
+    let q = w.level.push_out(math.Vec3.new(at.x, w.p.pos.y, at.z), 0.30)
+    math.Vec3.new(q.x, at.y, q.z)
+}
+
+priv fn World.cam_dir(_w: World, c: Cam) -> math.Vec3 {
+    let cp = std.f32.cos(c.pitch)
+    math.Vec3.new(std.f32.sin(c.yaw) * cp, -std.f32.sin(c.pitch), std.f32.cos(c.yaw) * cp)
+}
+
+/// Eye position and view direction, with shake applied. `shake` scales it (0 turns it off).
+pub fn World.view(w: World, shake: f32) -> (math.Vec3, math.Vec3) {
+    let c = w.cam
+    let d = w.cam_dir(c)
+    let s = c.trauma * c.trauma * shake
+    let t = w.time
+    let jx = std.f32.sin(t * 71.0) * 0.6 + std.f32.sin(t * 113.0) * 0.4
+    let jy = std.f32.sin(t * 83.0 + 1.0) * 0.6 + std.f32.sin(t * 127.0) * 0.4
+    let r = right(c.yaw)
+    let up = r.cross(d).normalize_or_zero()
+    let eye = c.focus.sub(d.scale(c.dist)).add(r.scale(-c.side + jx * s * 0.10)).add(up.scale(0.12 + jy * s * 0.10)).add(math.Vec3.new(0.0, c.lift, 0.0)).add(c.kick.scale(shake))
+    // from up there, look down past the hunter's hat at the ground they are facing
+    // or, with a foe locked, at the ground between the two
+    let reach: f32 = 0.45
+    if w.p.lock != 0 { reach = std.f32.max(0.80, std.f32.min(1.35, flat(w.foes[w.p.lock - 1].pos.sub(c.focus)).length() * 0.45)) }
+    let over = c.focus.add(fwd(c.yaw).scale(reach)).add(math.Vec3.new(0.0, -0.30, 0.0)).sub(eye).normalize_or_zero()
+    let base = d.lerp(over, std.f32.min(1.0, c.lift * (if w.p.lock != 0 { 0.8f32 } else { 1.3 })))
+    let look = base.add(r.scale(jy * s * 0.018)).add(up.scale(jx * s * 0.018)).normalize_or_zero()
+    let y = std.f32.max(eye.y, w.p.pos.y + 0.2)
+    // shake and smoothing can still nudge the eye a little; this has the last word
+    let safe = w.level.push_out(math.Vec3.new(eye.x, y - 1.0, eye.z), 0.14)
+    (math.Vec3.new(safe.x, y, safe.z), look)
+}

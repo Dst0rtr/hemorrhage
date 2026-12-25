@@ -1,0 +1,206 @@
+/// The key poses: player attacks, gun, heal, dodge, hits, and the villager's set.
+namespace hem.pose
+
+/// (wind-up, strike) for each player move id in `hem.sim`.
+pub fn player_keys(id: u64) -> (Key, Key) {
+    let b = rest()
+    match id {
+        // folded saw, right to left
+        0 => (
+            with(b, [(PZ, -0.06), (P_YAW, 0.55), (C_YAW, 0.75), (H_YAW, -1.1), (R_AZ, 1.35), (R_EL, 0.45), (R_RAD, 0.72), (W_AZ, 2.35), (W_EL, 0.75), (L_AZ, -0.1), (L_EL, -0.5), (L_RAD, 0.7), (FLZ, 0.30), (FRZ, -0.30)]),
+            with(b, [(PY, -0.13), (PZ, 0.12), (P_YAW, -0.45), (P_PITCH, 0.16), (C_YAW, -0.65), (C_PITCH, 0.16), (H_YAW, 0.95), (R_AZ, -0.75), (R_EL, -0.42), (R_RAD, 0.93), (W_AZ, -1.35), (W_EL, -0.40), (L_AZ, 0.9), (L_EL, -0.7), (FLZ, 0.38), (FRZ, -0.42)])
+        )
+        // left to right backhand
+        1 => (
+            with(b, [(PZ, -0.02), (P_YAW, -0.55), (C_YAW, -0.75), (H_YAW, 1.1), (R_AZ, -0.95), (R_EL, 0.20), (R_RAD, 0.66), (W_AZ, -2.35), (W_EL, 0.55), (L_AZ, 0.7), (L_EL, -0.7), (FLZ, 0.26), (FRZ, -0.24)]),
+            with(b, [(PY, -0.12), (PZ, 0.13), (P_YAW, 0.50), (P_PITCH, 0.14), (C_YAW, 0.60), (H_YAW, -0.95), (R_AZ, 1.05), (R_EL, -0.12), (R_RAD, 0.97), (W_AZ, 1.65), (W_EL, -0.12), (L_AZ, 0.2), (L_EL, -0.6), (FRZ, 0.36), (FLZ, -0.30)])
+        )
+        // rising cut
+        2 => (
+            with(b, [(PY, -0.20), (P_YAW, 0.50), (C_YAW, 0.65), (C_PITCH, 0.30), (H_YAW, -1.0), (H_PITCH, -0.3), (R_AZ, 1.15), (R_EL, -1.05), (R_RAD, 0.85), (W_AZ, 2.0), (W_EL, -0.85), (FLZ, 0.34), (FRZ, -0.30)]),
+            with(b, [(PY, -0.02), (PZ, 0.10), (P_YAW, -0.40), (C_YAW, -0.60), (C_PITCH, -0.12), (H_YAW, 0.9), (R_AZ, -0.55), (R_EL, 0.75), (R_RAD, 0.95), (W_AZ, -1.0), (W_EL, 1.05), (L_AZ, 1.0), (L_EL, -0.9), (FRZ, 0.34), (FLZ, -0.32)])
+        )
+        // overhead finisher, and the folded heavy
+        3 | 4 => (
+            with(b, [(PY, 0.02), (PZ, -0.10), (P_YAW, 0.25), (P_PITCH, -0.12), (C_YAW, 0.30), (C_PITCH, -0.18), (H_PITCH, 0.15), (H_YAW, -0.5), (R_AZ, 0.25), (R_EL, 1.45), (R_RAD, 0.80), (W_AZ, 0.15), (W_EL, 2.45), (L_AZ, 0.1), (L_EL, 0.35), (L_RAD, 0.75), (FLZ, 0.34), (FRZ, -0.30)]),
+            with(b, [(PY, -0.24), (PZ, 0.22), (P_YAW, -0.10), (P_PITCH, 0.34), (C_YAW, -0.15), (C_PITCH, 0.34), (H_PITCH, -0.45), (H_YAW, 0.1), (R_AZ, -0.05), (R_EL, -0.62), (R_RAD, 0.97), (W_AZ, -0.05), (W_EL, -0.62), (L_AZ, 0.9), (L_EL, -0.6), (FRZ, 0.44), (FLZ, -0.40)])
+        )
+        // long cleaver, wide right to left
+        5 => (
+            with(b, [(PY, -0.10), (PZ, -0.08), (P_YAW, 0.85), (C_YAW, 0.85), (H_YAW, -1.45), (R_AZ, 1.30), (R_EL, 0.05), (R_RAD, 0.80), (W_AZ, 2.45), (W_EL, 0.25), (TWO, 0.0), (L_AZ, -0.5), (L_EL, -0.25), (L_RAD, 0.8), (FLZ, 0.36), (FRZ, -0.36)]),
+            with(b, [(PY, -0.17), (PZ, 0.16), (P_YAW, -0.75), (P_PITCH, 0.18), (C_YAW, -0.85), (H_YAW, 1.35), (R_AZ, -0.90), (R_EL, -0.20), (R_RAD, 0.98), (W_AZ, -1.60), (W_EL, -0.12), (L_AZ, 1.2), (L_EL, -0.5), (FRZ, 0.46), (FLZ, -0.40)])
+        )
+        // long cleaver, wide left to right
+        6 => (
+            with(b, [(PY, -0.10), (P_YAW, -0.85), (C_YAW, -0.85), (H_YAW, 1.45), (R_AZ, -1.05), (R_EL, 0.05), (R_RAD, 0.70), (W_AZ, -2.50), (W_EL, 0.22), (L_AZ, 0.9), (L_EL, -0.4), (FRZ, 0.30), (FLZ, -0.30)]),
+            with(b, [(PY, -0.17), (PZ, 0.16), (P_YAW, 0.75), (P_PITCH, 0.16), (C_YAW, 0.80), (H_YAW, -1.3), (R_AZ, 1.10), (R_EL, -0.12), (R_RAD, 1.0), (W_AZ, 1.75), (W_EL, -0.08), (L_AZ, 0.4), (L_EL, -0.6), (FLZ, 0.46), (FRZ, -0.40)])
+        )
+        // long cleaver, two-handed overhead
+        7 => (
+            with(b, [(PY, 0.03), (PZ, -0.14), (P_PITCH, -0.16), (C_PITCH, -0.24), (C_YAW, 0.20), (H_PITCH, 0.25), (H_YAW, -0.3), (R_AZ, 0.0), (R_EL, 1.50), (R_RAD, 0.86), (W_AZ, 0.05), (W_EL, 2.70), (TWO, 1.0), (FLZ, 0.36), (FRZ, -0.34)]),
+            with(b, [(PY, -0.30), (PZ, 0.26), (P_YAW, 0.0), (P_PITCH, 0.40), (C_YAW, 0.0), (C_PITCH, 0.40), (H_PITCH, -0.55), (H_YAW, 0.0), (R_AZ, -0.15), (R_EL, -0.55), (R_RAD, 0.98), (W_AZ, -0.05), (W_EL, -0.50), (TWO, 1.0), (FRZ, 0.50), (FLZ, -0.44)])
+        )
+        // long heavy: a full-body reaping sweep
+        8 => (
+            with(b, [(PY, -0.20), (PZ, -0.12), (P_YAW, 1.25), (C_YAW, 1.00), (H_YAW, -1.9), (R_AZ, 1.35), (R_EL, -0.20), (R_RAD, 0.84), (W_AZ, 2.75), (W_EL, 0.05), (L_AZ, -0.9), (L_EL, -0.2), (L_RAD, 0.8), (FLZ, 0.42), (FRZ, -0.42)]),
+            with(b, [(PY, -0.24), (PZ, 0.22), (P_YAW, -1.25), (P_PITCH, 0.20), (C_YAW, -1.00), (H_YAW, 1.9), (R_AZ, -1.00), (R_EL, -0.10), (R_RAD, 1.0), (W_AZ, -1.90), (W_EL, 0.0), (L_AZ, 1.3), (L_EL, -0.3), (FRZ, 0.52), (FLZ, -0.46)])
+        )
+        // unfolding: flung overhead so the blade snaps open
+        9 => (
+            with(b, [(P_YAW, 0.60), (C_YAW, 0.70), (C_PITCH, -0.10), (H_YAW, -1.0), (R_AZ, 1.10), (R_EL, 0.95), (R_RAD, 0.70), (W_AZ, 2.2), (W_EL, 1.35), (L_AZ, 0.1), (L_EL, -0.3), (FLZ, 0.32), (FRZ, -0.30)]),
+            with(b, [(PY, -0.20), (PZ, 0.18), (P_YAW, -0.50), (P_PITCH, 0.25), (C_YAW, -0.55), (C_PITCH, 0.22), (H_YAW, 0.9), (R_AZ, -0.40), (R_EL, -0.45), (R_RAD, 1.0), (W_AZ, -0.65), (W_EL, -0.45), (L_AZ, 1.1), (L_EL, -0.6), (FRZ, 0.46), (FLZ, -0.40)])
+        )
+        // folding: dragged up and in
+        10 => (
+            with(b, [(PY, -0.16), (P_YAW, -0.45), (C_YAW, -0.60), (H_YAW, 0.9), (R_AZ, -0.60), (R_EL, -0.50), (R_RAD, 0.80), (W_AZ, -1.6), (W_EL, -0.50), (FLZ, 0.30), (FRZ, -0.28)]),
+            with(b, [(PY, -0.08), (PZ, 0.16), (P_YAW, 0.45), (C_YAW, 0.55), (H_YAW, -0.85), (R_AZ, 0.95), (R_EL, 0.30), (R_RAD, 0.95), (W_AZ, 1.5), (W_EL, 0.55), (L_AZ, 0.6), (L_EL, -0.8), (FRZ, 0.40), (FLZ, -0.34)])
+        )
+        // dash thrust-cut
+        11 => (
+            with(b, [(PY, -0.24), (PZ, -0.05), (P_YAW, 0.60), (P_PITCH, 0.20), (C_YAW, 0.50), (H_YAW, -0.95), (R_AZ, 1.0), (R_EL, -0.40), (R_RAD, 0.55), (W_AZ, 0.6), (W_EL, 0.05), (FLZ, 0.34), (FRZ, -0.40)]),
+            with(b, [(PY, -0.26), (PZ, 0.28), (P_YAW, -0.55), (P_PITCH, 0.30), (C_YAW, -0.50), (H_YAW, 0.95), (R_AZ, -0.20), (R_EL, -0.02), (R_RAD, 1.0), (W_AZ, -0.55), (W_EL, 0.0), (L_AZ, 1.2), (L_EL, -0.9), (FRZ, 0.52), (FLZ, -0.50)])
+        )
+        // running leap
+        _ => (
+            with(b, [(PY, 0.16), (P_YAW, 0.35), (P_PITCH, 0.10), (C_YAW, 0.40), (C_PITCH, -0.12), (H_YAW, -0.7), (R_AZ, 0.45), (R_EL, 1.35), (R_RAD, 0.85), (W_AZ, 0.6), (W_EL, 2.30), (L_AZ, 0.4), (L_EL, 0.2), (FRY, 0.30), (FRZ, -0.35), (FLY, 0.26), (FLZ, 0.30)]),
+            with(b, [(PY, -0.32), (PZ, 0.24), (P_YAW, -0.20), (P_PITCH, 0.42), (C_YAW, -0.25), (C_PITCH, 0.34), (H_PITCH, -0.5), (H_YAW, 0.3), (R_AZ, -0.15), (R_EL, -0.70), (R_RAD, 1.0), (W_AZ, -0.2), (W_EL, -0.70), (L_AZ, 1.1), (L_EL, -0.5), (FRZ, 0.50), (FLZ, -0.46)])
+        )
+    }
+}
+
+/// A low spring: push off the trailing foot, gather, and land on the leading one.
+pub fn dodge_key(t: f32, vr: f32, vf: f32) -> Key {
+    let u = std.f32.min(1.0, t / 0.34)
+    // the lean comes early and is gone by the landing
+    let lean = if u < 0.28 { ease_out(u / 0.28) } else { 1.0 - smooth((u - 0.28) / 0.72) }
+    let hop = std.f32.sin(u * std.f32.PI)
+    let land = smooth((u - 0.62) / 0.25) * (1.0 - 0.5 * smooth((u - 0.87) / 0.13))
+    // how far each foot is along the way we are going
+    let lead = -0.05 + 0.50 * ease_out(u / 0.45) - 0.22 * smooth((u - 0.65) / 0.35)
+    let trail = -0.50 + 0.38 * smooth((u - 0.25) / 0.60)
+    // the foot on the side we are going leads
+    let (r, l) = if vr >= -0.2 { (lead, trail) } else { (trail, lead) }
+    with(rest(), [
+        (PY, -0.14 - 0.16 * lean - 0.10 * land), (P_PITCH, 0.12 + 0.50 * vf * lean), (P_ROLL, 0.52 * vr * lean)
+        (C_PITCH, 0.14 + 0.16 * lean + 0.10 * land), (C_ROLL, -0.18 * vr * lean), (H_PITCH, -0.16 - 0.30 * vf * lean)
+        (R_AZ, 0.9 + 0.35 * lean), (R_EL, -0.65 + 0.20 * lean), (R_RAD, 0.85), (W_AZ, 1.2 + 0.5 * lean), (W_EL, -0.4)
+        (L_AZ, 0.8 + 0.45 * lean), (L_EL, -0.6 + 0.35 * lean)
+        (FRX, 0.13 + r * vr), (FRZ, r * vf), (FRY, 0.12 * hop)
+        (FLX, -0.13 + l * vr), (FLZ, l * vf), (FLY, 0.12 * hop)
+    ])
+}
+
+pub fn gun_key(t: f32) -> Key {
+    let up = with(rest(), [(P_YAW, 0.55), (C_YAW, 0.45), (H_YAW, -0.95), (L_AZ, 0.95), (L_EL, 0.05), (L_RAD, 0.97), (O_EL, 0.0), (AIM, 1.0), (MARK_Y, 1.3), (MARK_Z, 9.0), (R_AZ, 0.9), (R_EL, -0.8), (FLZ, 0.30), (FRZ, -0.26)])
+    let kick = with(up, [(C_PITCH, -0.10), (L_RAD, 0.85), (O_EL, 0.45)])
+    if t < 0.12 { return rest().lerp(up, ease_out(t / 0.10)) }
+    if t < 0.19 { return up.lerp(kick, ease_out((t - 0.12) / 0.05)) }
+    kick.lerp(rest(), smooth((t - 0.22) / 0.30))
+}
+
+pub fn heal_key(t: f32) -> Key {
+    let jab = with(rest(), [(PY, -0.12), (P_PITCH, 0.14), (C_PITCH, 0.24), (H_PITCH, 0.12), (L_AZ, -0.55), (L_EL, -0.95), (L_RAD, 0.72), (O_EL, -1.5)])
+    let lift = with(rest(), [(L_AZ, 0.5), (L_EL, 0.2), (L_RAD, 0.6), (O_EL, 0.6)])
+    if t < 0.24 { return rest().lerp(lift, ease_out(t / 0.2)) }
+    if t < 0.36 { return lift.lerp(jab, ease_in((t - 0.24) / 0.12)) }
+    jab.lerp(rest(), smooth((t - 0.52) / 0.3))
+}
+
+pub fn hurt_key(t: f32, side: f32) -> Key {
+    let k = with(rest(), [(PY, -0.12), (PZ, -0.14), (P_PITCH, -0.22), (C_PITCH, -0.16), (C_YAW, 0.45 * side), (H_PITCH, 0.35), (R_AZ, 1.2), (R_EL, -0.3), (L_AZ, 1.1), (L_EL, -0.2), (FRZ, -0.34), (FLZ, 0.12)])
+    if t < 0.07 { return rest().lerp(k, ease_out(t / 0.06)) }
+    k.lerp(rest(), smooth((t - 0.10) / 0.30))
+}
+
+/// Thrown on the back, then up again.
+pub fn down_key(t: f32, dead: bool) -> Key {
+    let k = with(rest(), [(PY, -0.78), (TIP, -1.42), (P_PITCH, 0.10), (C_PITCH, 0.12), (R_AZ, 1.35), (R_EL, -0.25), (W_AZ, 1.4), (W_EL, -0.1), (L_AZ, 1.35), (L_EL, 0.15), (FRZ, 0.10), (FLZ, 0.0), (FRY, 0.05), (FRX, 0.24), (FLX, -0.22)])
+    if t < 0.32 { return rest().lerp(k, ease_out(t / 0.30)) }
+    if dead { return k }
+    let crouch = with(rest(), [(PY, -0.36), (P_PITCH, 0.45), (C_PITCH, 0.3), (FRZ, -0.25), (FLZ, 0.25)])
+    if t < 0.85 { return k.lerp(crouch, smooth((t - 0.50) / 0.35)) }
+    crouch.lerp(rest(), smooth((t - 0.85) / 0.2))
+}
+
+pub fn die_key(t: f32) -> Key {
+    let knees = with(rest(), [(PY, -0.50), (P_PITCH, 0.15), (C_PITCH, 0.45), (H_PITCH, 0.40), (R_EL, -1.2), (L_EL, -1.2), (FRZ, -0.40), (FLZ, -0.36), (FRX, 0.16), (FLX, -0.16)])
+    let flat = with(knees, [(PY, -0.80), (TIP, 1.30), (C_PITCH, 0.1), (H_PITCH, -0.1), (R_AZ, 1.2), (R_EL, 0.3), (L_AZ, 1.2), (L_EL, 0.2), (FRZ, 0.0), (FLZ, 0.0)])
+    if t < 0.45 { return rest().lerp(knees, ease_out(t / 0.4)) }
+    knees.lerp(flat, ease_in((t - 0.45) / 0.5))
+}
+
+/// The visceral attack: arm drawn back, driven in, held, torn out.
+pub fn gore_key(t: f32) -> Key {
+    let draw = with(rest(), [(PY, -0.12), (PZ, -0.10), (P_YAW, 0.85), (C_YAW, 0.70), (H_YAW, -1.4), (R_AZ, 1.6), (R_EL, -0.25), (R_RAD, 0.6), (W_AZ, 2.6), (W_EL, -0.5), (L_AZ, -0.2), (L_EL, 0.0), (L_RAD, 0.9), (FLZ, 0.36), (FRZ, -0.36)])
+    let into = with(rest(), [(PY, -0.16), (PZ, 0.24), (P_YAW, -0.55), (P_PITCH, 0.24), (C_YAW, -0.50), (H_YAW, 0.95), (R_AZ, -0.25), (R_EL, -0.10), (R_RAD, 1.0), (W_AZ, 0.9), (W_EL, -1.1), (L_AZ, 0.8), (L_EL, -0.6), (FRZ, 0.44), (FLZ, -0.40)])
+    let rip = with(rest(), [(PY, -0.06), (PZ, -0.12), (P_YAW, 0.80), (C_YAW, 0.80), (C_PITCH, -0.16), (H_YAW, -1.3), (R_AZ, 1.5), (R_EL, 0.55), (R_RAD, 1.0), (W_AZ, 2.0), (W_EL, 0.4), (L_AZ, 0.9), (L_EL, -0.3), (FLZ, 0.34), (FRZ, -0.40)])
+    if t < 0.26 { return rest().lerp(draw, ease_out(t / 0.22)) }
+    if t < 0.36 { return draw.lerp(into, ease_in((t - 0.26) / 0.08)) }
+    if t < 0.72 { return into }
+    if t < 0.84 { return into.lerp(rip, ease_out((t - 0.72) / 0.10)) }
+    rip.lerp(rest(), smooth((t - 0.95) / 0.30))
+}
+
+pub fn use_key(t: f32) -> Key {
+    let k = with(rest(), [(PY, -0.40), (P_PITCH, 0.30), (C_PITCH, 0.25), (H_PITCH, 0.15), (L_AZ, -0.2), (L_EL, -0.1), (L_RAD, 0.85), (O_EL, -0.8), (FRZ, -0.36), (FLZ, 0.26)])
+    rest().lerp(k, smooth(t / 0.3))
+}
+
+// ---- villager ----
+pub fn foe_keys(id: u64) -> (Key, Key) {
+    let b = stoop()
+    match id {
+        // overhead chop: axe held high, unmistakable
+        0 => (
+            with(b, [(PY, 0.0), (PZ, -0.14), (P_PITCH, -0.10), (C_PITCH, -0.22), (H_PITCH, 0.05), (C_YAW, 0.30), (R_AZ, 0.20), (R_EL, 1.42), (R_RAD, 0.92), (W_AZ, 0.1), (W_EL, 2.05), (L_AZ, 0.2), (L_EL, 0.5), (L_RAD, 0.85), (FLZ, 0.30), (FRZ, -0.32)]),
+            with(b, [(PY, -0.30), (PZ, 0.24), (P_PITCH, 0.45), (C_PITCH, 0.45), (C_YAW, -0.10), (H_PITCH, -0.5), (R_AZ, -0.05), (R_EL, -0.70), (R_RAD, 1.0), (W_AZ, -0.05), (W_EL, -0.75), (L_AZ, 0.9), (L_EL, -0.5), (FRZ, 0.46), (FLZ, -0.38)])
+        )
+        // swing from the right
+        1 => (
+            with(b, [(P_YAW, 0.75), (C_YAW, 0.85), (C_PITCH, 0.15), (H_YAW, -1.45), (R_AZ, 1.45), (R_EL, 0.25), (R_RAD, 0.92), (W_AZ, 2.25), (W_EL, 0.55), (L_AZ, 0.2), (L_EL, -0.2), (FLZ, 0.32), (FRZ, -0.32)]),
+            with(b, [(PY, -0.18), (PZ, 0.16), (P_YAW, -0.55), (C_YAW, -0.70), (H_YAW, 1.1), (R_AZ, -0.85), (R_EL, -0.25), (R_RAD, 1.0), (W_AZ, -1.55), (W_EL, -0.15), (L_AZ, 1.1), (L_EL, -0.5), (FRZ, 0.42), (FLZ, -0.36)])
+        )
+        // the return swing
+        2 => (
+            with(b, [(P_YAW, -0.75), (C_YAW, -0.85), (C_PITCH, 0.20), (H_YAW, 1.45), (R_AZ, -1.05), (R_EL, 0.15), (R_RAD, 0.80), (W_AZ, -2.35), (W_EL, 0.45), (L_AZ, 1.0), (L_EL, -0.4), (FRZ, 0.32), (FLZ, -0.32)]),
+            with(b, [(PY, -0.18), (PZ, 0.18), (P_YAW, 0.60), (C_YAW, 0.70), (H_YAW, -1.2), (R_AZ, 1.05), (R_EL, -0.20), (R_RAD, 1.0), (W_AZ, 1.65), (W_EL, -0.10), (L_AZ, 0.4), (L_EL, -0.5), (FLZ, 0.42), (FRZ, -0.36)])
+        )
+        // coiled, then hurls itself forward
+        _ => (
+            with(b, [(PY, -0.36), (PZ, -0.20), (P_YAW, 0.70), (P_PITCH, 0.30), (C_YAW, 0.70), (H_YAW, -1.3), (H_PITCH, -0.6), (R_AZ, 1.75), (R_EL, 0.05), (R_RAD, 0.95), (W_AZ, 2.75), (W_EL, 0.35), (L_AZ, -0.2), (L_EL, 0.05), (L_RAD, 0.95), (FLZ, 0.42), (FRZ, -0.46)]),
+            with(b, [(PY, -0.16), (PZ, 0.34), (P_YAW, -0.60), (P_PITCH, 0.55), (C_YAW, -0.60), (C_PITCH, 0.25), (H_YAW, 1.1), (H_PITCH, -0.6), (R_AZ, -0.55), (R_EL, 0.05), (R_RAD, 1.0), (W_AZ, -0.80), (W_EL, -0.05), (L_AZ, 1.3), (L_EL, -0.6), (FRZ, 0.56), (FLZ, -0.54), (FLY, 0.10)])
+        )
+    }
+}
+
+pub fn foe_stagger(t: f32, side: f32) -> Key {
+    let k = with(stoop(), [(PY, -0.08), (PZ, -0.20), (P_PITCH, -0.30), (C_PITCH, -0.12), (C_YAW, 0.65 * side), (H_PITCH, 0.40), (H_YAW, 0.4 * side), (R_AZ, 1.4), (R_EL, 0.1), (R_RAD, 0.9), (W_AZ, 1.8), (W_EL, 0.3), (L_AZ, 1.3), (L_EL, 0.1), (FRZ, -0.44), (FLZ, 0.06)])
+    if t < 0.08 { return stoop().lerp(k, ease_out(t / 0.06)) }
+    k.lerp(stoop(), smooth((t - 0.16) / 0.42))
+}
+
+/// Dropped to its knees and wide open.
+pub fn foe_parried(t: f32) -> Key {
+    let reel = with(stoop(), [(PZ, -0.24), (P_PITCH, -0.40), (C_PITCH, -0.30), (H_PITCH, 0.5), (R_AZ, 1.6), (R_EL, 0.7), (W_AZ, 2.2), (W_EL, 0.9), (L_AZ, 1.5), (L_EL, 0.4), (FRZ, -0.46)])
+    let kneel = with(stoop(), [(PY, -0.50), (P_PITCH, 0.10), (C_PITCH, 0.30), (H_PITCH, 0.35 + 0.05 * std.f32.sin(t * 5.0)), (R_AZ, 0.7), (R_EL, -1.25), (R_RAD, 0.95), (W_AZ, 0.6), (W_EL, -0.3), (L_AZ, 0.6), (L_EL, -1.2), (L_RAD, 0.95), (FRZ, -0.42), (FLZ, 0.16), (FLX, -0.20)])
+    if t < 0.12 { return stoop().lerp(reel, ease_out(t / 0.10)) }
+    reel.lerp(kneel, smooth((t - 0.14) / 0.30))
+}
+
+pub fn foe_gored(t: f32) -> Key {
+    let hung = with(stoop(), [(PY, -0.04), (PZ, -0.10), (P_PITCH, 0.28), (C_PITCH, 0.45), (H_PITCH, -0.7), (R_AZ, 1.0), (R_EL, -0.7), (L_AZ, 0.9), (L_EL, -0.6), (FRZ, -0.30), (FLZ, -0.18)])
+    if t < 0.32 { return foe_parried(1.0) }
+    foe_parried(1.0).lerp(hung, ease_out((t - 0.32) / 0.08))
+}
+
+pub fn foe_die(t: f32, side: f32) -> Key {
+    let spin = with(stoop(), [(PZ, -0.16), (P_PITCH, -0.35), (C_YAW, 0.9 * side), (H_PITCH, 0.6), (R_AZ, 1.5), (R_EL, 0.6), (L_AZ, 1.5), (L_EL, 0.5), (FRZ, -0.36)])
+    let flat = with(stoop(), [(PY, -0.80), (TIP, -1.45), (P_PITCH, 0.05), (C_PITCH, 0.05), (H_PITCH, 0.1), (H_YAW, 0.7 * side), (R_AZ, 1.5), (R_EL, 0.15), (W_AZ, 1.9), (W_EL, -0.05), (L_AZ, 1.5), (L_EL, 0.35), (FRZ, 0.05), (FLZ, 0.0), (FRX, 0.26), (FLX, -0.16)])
+    if t < 0.14 { return stoop().lerp(spin, ease_out(t / 0.10)) }
+    spin.lerp(flat, ease_in((t - 0.14) / 0.42))
+}
+
+pub fn foe_howl(t: f32) -> Key {
+    let k = with(stoop(), [(PY, 0.0), (P_PITCH, -0.06), (C_PITCH, -0.20), (H_PITCH, -0.35), (R_AZ, 0.9), (R_EL, 0.9), (R_RAD, 0.95), (W_AZ, 0.6), (W_EL, 1.2), (L_AZ, 1.0), (L_EL, -0.3), (JAW, 1.0)])
+    stoop().lerp(k, smooth(t / 0.18))
+}

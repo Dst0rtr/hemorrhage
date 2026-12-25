@@ -1,0 +1,179 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FrameU
+{
+    float4x4 vp;
+    float4x4 svp;
+    float4x4 inv;
+    float4 cam;
+    float4 sun;
+    float4 misc;
+    float4 moon;
+    float4 lights[32];
+};
+
+struct main0_out
+{
+    float4 o_color [[color(0)]];
+    float4 o_surf [[color(1)]];
+    float o_dist [[color(2)]];
+};
+
+struct main0_in
+{
+    float2 i_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float3 haze_tint(thread const float& blood)
+{
+    return mix(float3(0.012500000186264514923095703125, 0.01750000007450580596923828125, 0.0320000015199184417724609375), float3(0.034000001847743988037109375, 0.004999999888241291046142578125, 0.0074999998323619365692138671875), float3(blood));
+}
+
+static inline __attribute__((always_inline))
+float3 moon_tint(thread const float& blood)
+{
+    return mix(float3(1.0, 0.89999997615814208984375, 0.7400000095367431640625), float3(1.0, 0.115000002086162567138671875, 0.054999999701976776123046875), float3(blood));
+}
+
+static inline __attribute__((always_inline))
+float h21(thread const float2& p)
+{
+    float3 q = fract(p.xyx * 0.103100001811981201171875);
+    q += float3(dot(q, q.yzx + float3(33.3300018310546875)));
+    return fract((q.x + q.y) * q.z);
+}
+
+static inline __attribute__((always_inline))
+float2 h22(thread const float2& p)
+{
+    float3 q = fract(p.xyx * float3(0.103100001811981201171875, 0.10300000011920928955078125, 0.097300000488758087158203125));
+    q += float3(dot(q, q.yzx + float3(33.3300018310546875)));
+    return fract((q.xx + q.yz) * q.zy);
+}
+
+static inline __attribute__((always_inline))
+float vnoise(thread const float2& p)
+{
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = (f * f) * (float2(3.0) - (f * 2.0));
+    float2 param = i;
+    float2 param_1 = i + float2(1.0, 0.0);
+    float2 param_2 = i + float2(0.0, 1.0);
+    float2 param_3 = i + float2(1.0);
+    return mix(mix(h21(param), h21(param_1), f.x), mix(h21(param_2), h21(param_3), f.x), f.y);
+}
+
+static inline __attribute__((always_inline))
+float fbm(thread float2& p)
+{
+    float a = 0.5;
+    float s = 0.0;
+    for (int i = 0; i < 5; i++)
+    {
+        float2 param = p;
+        s += (a * vnoise(param));
+        p = (p * 2.0299999713897705078125) + float2(17.1000003814697265625);
+        a *= 0.5;
+    }
+    return s;
+}
+
+static inline __attribute__((always_inline))
+float3 sky(thread const float3& d, thread const float3& m, thread const float& blood, thread const float& time, thread const bool& sharp)
+{
+    float up = fast::max(d.y, 0.0);
+    float param = blood;
+    float3 c = mix(haze_tint(param) * 1.5, mix(float3(0.002199999988079071044921875, 0.00340000004507601261138916015625, 0.00850000046193599700927734375), float3(0.0074999998323619365692138671875, 0.00120000005699694156646728515625, 0.0030000000260770320892333984375), float3(blood)), float3(powr(fast::clamp(up * 1.5, 0.0, 1.0), 0.550000011920928955078125)));
+    float near = fast::max(dot(d, m), 0.0);
+    float param_1 = blood;
+    float3 tint = moon_tint(param_1);
+    c += (tint * (((0.01200000010430812835693359375 * powr(near, 6.0)) + (0.0350000001490116119384765625 * powr(near, 40.0))) + (0.085000000894069671630859375 * powr(near, 160.0))));
+    c += ((float3(0.02999999932944774627685546875, 0.00449999980628490447998046875, 0.0040000001899898052215576171875) * exp((-up) * 9.0)) * (0.3499999940395355224609375 + (0.64999997615814208984375 * powr(near, 3.0))));
+    float3 r = fast::normalize(cross(float3(0.0, 1.0, 0.0), m));
+    float3 u = cross(m, r);
+    float2 q = float2(dot(d, r), dot(d, u)) / float2(0.100000001490116119384765625);
+    float rr = length(q);
+    float _311;
+    if (near > 0.5)
+    {
+        _311 = 1.0 - smoothstep(0.98500001430511474609375, 1.0, rr);
+    }
+    else
+    {
+        _311 = 0.0;
+    }
+    float disc = _311;
+    if (sharp && (disc < 1.0))
+    {
+        float2 g = (d.xz / float2(d.y + 0.3499999940395355224609375)) * 90.0;
+        float2 id = floor(g);
+        float2 param_2 = id;
+        float s = h21(param_2);
+        if (s > 0.98500001430511474609375)
+        {
+            float2 param_3 = id;
+            float2 o = (fract(g) - float2(0.300000011920928955078125)) - (h22(param_3) * 0.4000000059604644775390625);
+            c += ((((((float3(0.699999988079071044921875, 0.800000011920928955078125, 1.0) * (1.0 - disc)) * smoothstep(0.100000001490116119384765625, 0.0, length(o))) * (s - 0.98500001430511474609375)) * 40.0) * smoothstep(0.0500000007450580596923828125, 0.3499999940395355224609375, up)) * (0.699999988079071044921875 + (0.300000011920928955078125 * sin((time * 2.0) + (s * 900.0)))));
+        }
+    }
+    if (disc > 0.0)
+    {
+        float z = sqrt(fast::max(1.0 - (rr * rr), 0.0));
+        float2 param_4 = (q * 1.7000000476837158203125) + float2(3.0);
+        float _409 = fbm(param_4);
+        float sea = smoothstep(0.4199999868869781494140625, 0.62000000476837158203125, _409);
+        float2 param_5 = (q * 6.0) + float2(9.0);
+        float _417 = fbm(param_5);
+        float pock = _417;
+        float crater = 0.0;
+        for (int i = 0; i < 3; i++)
+        {
+            float2 k = (q * (2.2000000476837158203125 + (1.89999997615814208984375 * float(i)))) + float2(float(i) * 7.69999980926513671875);
+            float2 id_1 = floor(k);
+            float2 param_6 = id_1;
+            float2 o_1 = (fract(k) - float2(0.5)) - ((h22(param_6) - float2(0.5)) * 0.5);
+            float l = length(o_1);
+            float2 param_7 = id_1 + float2(4.0);
+            crater += (((smoothstep(0.20000000298023223876953125, 0.1599999964237213134765625, l) - (smoothstep(0.2599999904632568359375, 0.20000000298023223876953125, l) * 1.39999997615814208984375)) * step(0.449999988079071044921875, h21(param_7))) * 0.100000001490116119384765625);
+        }
+        float lum = (((1.25 - (0.62000000476837158203125 * sea)) + (0.25 * (pock - 0.5))) + crater) * (0.62000000476837158203125 + (0.37999999523162841796875 * z));
+        c = mix(c, (tint * lum) * mix(0.949999988079071044921875, 1.0, blood), float3(disc));
+    }
+    float2 w = d.xz / float2(up + 0.1599999964237213134765625);
+    float2 param_8 = (w * float2(0.550000011920928955078125, 1.5)) + float2(time * 0.006000000052154064178466796875, time * 0.00200000009499490261077880859375);
+    float _533 = fbm(param_8);
+    float n = _533;
+    if (sharp)
+    {
+        float2 param_9 = (w * float2(2.099999904632568359375, 5.19999980926513671875)) - float2(time * 0.00999999977648258209228515625, 0.0);
+        float _549 = fbm(param_9);
+        n = mix(n, _549, 0.300000011920928955078125);
+    }
+    float cl = smoothstep(0.4600000083446502685546875, 0.7799999713897705078125, n) * smoothstep(0.0, 0.100000001490116119384765625, up);
+    float param_10 = blood;
+    float3 lit = (haze_tint(param_10) * 0.89999997615814208984375) + ((tint * ((0.12999999523162841796875 * powr(near, 26.0)) + (0.00999999977648258209228515625 * powr(near, 3.0)))) * (1.0 - (0.60000002384185791015625 * smoothstep(0.60000002384185791015625, 0.85000002384185791015625, n))));
+    return mix(c, lit, float3(cl * 0.87999999523162841796875));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant FrameU& u [[buffer(0)]])
+{
+    main0_out out = {};
+    float4 p = u.inv * float4((in.i_uv.x * 2.0) - 1.0, 1.0 - (in.i_uv.y * 2.0), 1.0, 1.0);
+    float3 param = fast::normalize((p.xyz / float3(p.w)) - u.cam.xyz);
+    float3 param_1 = u.moon.xyz;
+    float param_2 = u.cam.w;
+    float param_3 = u.misc.x;
+    bool param_4 = true;
+    out.o_color = float4(sky(param, param_1, param_2, param_3, param_4), 0.0);
+    out.o_surf = float4(0.0, 0.0, 0.0, 1.0);
+    out.o_dist = 1000.0;
+    return out;
+}
+

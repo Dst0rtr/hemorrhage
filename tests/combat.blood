@@ -1,0 +1,605 @@
+/// Headless checks on the rules of the fight. They drive the real simulation with real inputs.
+namespace hem.tests
+
+/// A bare floor with one villager `z` metres ahead of the hunter, facing them.
+pub fn duel(z: f32) -> hem.sim.World {
+    let l = hem.sim.yard()
+    l.walls.clear()
+    l.foes = [hem.sim.villager(0.0, -3.0 + z, std.f32.PI)]
+    let w = hem.sim.World.new(move l)
+    w.fade = 0.0
+    w
+}
+
+pub fn run(mut w: hem.sim.World, secs: f32, inp: hem.sim.Input) {
+    let n = (secs * hem.sim.HZ).to_u64()
+    for _ in 0..n { w.step(inp) }
+}
+pub fn tap(mut w: hem.sim.World, b: u32) {
+    w.step(hem.sim.Input { held: b })
+    w.step(hem.sim.Input {})
+}
+/// Steps until `kind` is emitted, for at most `secs`.
+pub fn until(mut w: hem.sim.World, kind: hem.sim.Ev, secs: f32, inp: hem.sim.Input) -> bool {
+    let n = (secs * hem.sim.HZ).to_u64()
+    for _ in 0..n {
+        w.step(inp)
+        for e in w.events { if e.kind == kind { return true } }
+    }
+    false
+}
+/// Puts the villager into attack `id` right now.
+pub fn provoke(mut w: hem.sim.World, id: u64) {
+    w.foes[0].state = .Attack
+    w.foes[0].move_id = id
+    w.foes[0].t = 0.0
+    w.foes[0].token = true
+    w.foes[0].struck = false
+}
+
+test "a light attack in reach wounds and staggers" {
+    let w = duel(1.6)
+    tap(mut w, hem.sim.B_LIGHT)
+    run(mut w, 0.4, hem.sim.Input {})
+    assert w.foes[0].hp < w.foes[0].max_hp
+    assert w.foes[0].state == .Stagger
+}
+
+test "a light attack out of reach misses" {
+    let w = duel(5.5)
+    tap(mut w, hem.sim.B_LIGHT)
+    run(mut w, 0.25, hem.sim.Input {})
+    assert w.foes[0].hp == w.foes[0].max_hp
+}
+
+test "two light blows provoke an answer, and a heavy breaks it" {
+    let w = duel(1.6)
+    for _ in 0..2u64 {
+        tap(mut w, hem.sim.B_LIGHT)
+        assert until(mut w, .Hit, 0.6, hem.sim.Input {})
+    }
+    assert w.foes[0].state == .Attack
+    // the same opening, but finished with a transform attack instead
+    let v = duel(1.6)
+    tap(mut v, hem.sim.B_LIGHT)
+    run(mut v, 0.32, hem.sim.Input {})
+    tap(mut v, hem.sim.B_TRANSFORM)
+    run(mut v, 0.45, hem.sim.Input {})
+    assert v.foes[0].state == .Stagger
+}
+
+test "the answer to mashing glints and can be parried" {
+    let w = duel(1.6)
+    for _ in 0..2u64 {
+        tap(mut w, hem.sim.B_LIGHT)
+        let _ = until(mut w, .Hit, 0.6, hem.sim.Input {})
+    }
+    run(mut w, 0.15, hem.sim.Input {})
+    tap(mut w, hem.sim.B_GUN)
+    assert until(mut w, .Parry, 0.6, hem.sim.Input {})
+}
+
+test "standing in the chop hurts, and leaves health to rally back" {
+    let w = duel(1.6)
+    provoke(mut w, 0)
+    assert until(mut w, .Hurt, 1.2, hem.sim.Input {})
+    assert w.p.hp < 100.0
+    assert w.p.rally > w.p.hp
+    let low = w.p.hp
+    run(mut w, 0.45, hem.sim.Input {})
+    tap(mut w, hem.sim.B_LIGHT)
+    assert until(mut w, .Rally, 0.8, hem.sim.Input {})
+    assert w.p.hp > low
+}
+
+test "a dodge through the chop takes no damage" {
+    let w = duel(1.6)
+    provoke(mut w, 0)
+    run(mut w, 0.66, hem.sim.Input {})
+    tap(mut w, hem.sim.B_DODGE)
+    run(mut w, 0.4, hem.sim.Input {})
+    assert w.p.hp == 100.0
+}
+
+test "answering the glint at human speed parries every villager attack" {
+    for id in 0..4u64 {
+        for delay in [0.18f32, 0.25, 0.32] {
+            let w = duel(2.6)
+            provoke(mut w, id)
+            assert until(mut w, .Glint, 1.0, hem.sim.Input {})
+            run(mut w, delay, hem.sim.Input {})
+            tap(mut w, hem.sim.B_GUN)
+            assert until(mut w, .Parry, 0.3, hem.sim.Input {})
+            assert w.foes[0].state == .Parried
+        }
+    }
+}
+
+test "striking a villager that just missed always staggers it" {
+    let w = duel(1.6)
+    provoke(mut w, 0)
+    w.foes[0].t = 0.90
+    w.foes[0].struck = true
+    tap(mut w, hem.sim.B_LIGHT)
+    assert until(mut w, .Hit, 0.4, hem.sim.Input {})
+    assert w.foes[0].state == .Stagger
+}
+
+test "firing outside the window does not parry" {
+    let w = duel(2.6)
+    provoke(mut w, 0)
+    tap(mut w, hem.sim.B_GUN)
+    run(mut w, 0.3, hem.sim.Input {})
+    assert w.foes[0].state != .Parried
+    assert w.p.bullets == hem.sim.MAX_BULLETS - 1
+}
+
+test "a light attack on a parried foe is a visceral that kills" {
+    let w = duel(1.8)
+    w.foes[0].state = .Parried
+    w.foes[0].t = 0.0
+    w.p.hp = 40.0
+    w.p.rally = 40.0
+    tap(mut w, hem.sim.B_LIGHT)
+    assert w.p.state == .Visceral
+    assert until(mut w, .FoeDie, 1.6, hem.sim.Input {})
+    assert w.p.hp > 40.0
+}
+
+test "a buffered press comes out as soon as it can" {
+    let w = duel(12.0)
+    tap(mut w, hem.sim.B_DODGE)
+    run(mut w, 0.12, hem.sim.Input {})
+    tap(mut w, hem.sim.B_LIGHT)
+    run(mut w, 0.2, hem.sim.Input {})
+    assert w.p.state == .Attack
+    assert w.p.move_id == hem.sim.M_DASH
+}
+
+test "changing form mid-combo attacks and unfolds" {
+    let w = duel(1.6)
+    tap(mut w, hem.sim.B_LIGHT)
+    run(mut w, 0.32, hem.sim.Input {})
+    tap(mut w, hem.sim.B_TRANSFORM)
+    run(mut w, 0.15, hem.sim.Input {})
+    assert w.p.move_id == hem.sim.M_TO_LONG
+    run(mut w, 0.4, hem.sim.Input {})
+    assert w.p.form == 1
+    assert w.p.fold > 0.95
+}
+
+test "stamina runs out and comes back" {
+    let w = duel(16.0)
+    for _ in 0..9u64 {
+        tap(mut w, hem.sim.B_DODGE)
+        run(mut w, 0.38, hem.sim.Input {})
+    }
+    assert w.p.stam < 20.0
+    run(mut w, 3.0, hem.sim.Input {})
+    assert w.p.stam == 100.0
+}
+
+test "death hands control back in about two seconds, whole again" {
+    let w = duel(1.6)
+    w.p.hp = 5.0
+    provoke(mut w, 0)
+    assert until(mut w, .Die, 1.2, hem.sim.Input {})
+    assert until(mut w, .Respawn, 2.2, hem.sim.Input {})
+    assert w.p.hp == 100.0
+    assert w.p.state == .Free
+    assert w.deaths == 1
+}
+
+test "walls stop an enemy's swing" {
+    let w = duel(1.8)
+    w.level.walls.push(hem.sim.wall(0.0, 1.5, -2.1, 1.5, 1.5, 0.1))
+    provoke(mut w, 1)
+    run(mut w, 1.0, hem.sim.Input {})
+    assert w.p.hp == 100.0
+}
+
+test "holding a heavy does not slide the hunter" {
+    let w = duel(16.0)
+    let from = w.p.pos.z
+    run(mut w, 1.0, hem.sim.Input { held: hem.sim.B_HEAVY })
+    run(mut w, 0.8, hem.sim.Input {})
+    assert w.p.pos.z - from < 1.8
+    assert w.p.pos.z - from > 0.6
+}
+
+test "a second press between ticks still counts" {
+    let w = duel(16.0)
+    run(mut w, 0.2, hem.sim.Input { held: hem.sim.B_LIGHT })
+    w.step(hem.sim.Input { held: hem.sim.B_LIGHT, pressed: hem.sim.B_LIGHT })
+    run(mut w, 0.15, hem.sim.Input { held: hem.sim.B_LIGHT })
+    assert w.p.swings == 2
+}
+
+test "a growl wakes the whole group" {
+    let w = duel(8.0)
+    let other = hem.sim.villager(5.0, 6.0, 0.0)
+    w.foes.push(other)
+    assert until(mut w, .FoeAlert, 0.5, hem.sim.Input {})
+    run(mut w, 1.6, hem.sim.Input {})
+    assert w.foes[1].state != .Idle && w.foes[1].state != .Alert
+}
+
+test "a vial is not wasted at full health" {
+    let w = duel(16.0)
+    tap(mut w, hem.sim.B_HEAL)
+    run(mut w, 1.0, hem.sim.Input {})
+    assert w.p.vials == 5
+}
+
+test "the camera never enters a wall" {
+    for seed in 1..5u64 {
+        let w = hem.sim.World.new(move hem.sim.yard())
+        for i in 0..9000u64 {
+            w.step(hem.sim.mash(seed, i))
+            let (eye, _) = w.view(0.0)
+            for b in w.level.walls {
+                let d = eye.sub(b.c)
+                assert d.x.abs() > b.h.x || d.y.abs() > b.h.y || d.z.abs() > b.h.z
+            }
+        }
+    }
+}
+
+test "resting refills vials and brings the foes back" {
+    let w = duel(1.6)
+    w.foes[0].hp = 1.0
+    tap(mut w, hem.sim.B_LIGHT)
+    run(mut w, 1.0, hem.sim.Input {})
+    assert w.foes[0].state == .Dead
+    w.p.pos = w.level.lantern
+    w.p.vials = 0
+    tap(mut w, hem.sim.B_USE)
+    run(mut w, 1.5, hem.sim.Input {})
+    assert w.p.vials == 5
+    assert w.foes[0].state != .Dead
+}
+
+test "the same inputs replay to the same world" {
+    let a = hem.sim.World.new(move hem.sim.yard())
+    let b = hem.sim.World.new(move hem.sim.yard())
+    for i in 0..6000u64 {
+        a.step(hem.sim.mash(3, i))
+        b.step(hem.sim.mash(3, i))
+    }
+    assert a.p.pos.x == b.p.pos.x
+    assert a.p.pos.z == b.p.pos.z
+    assert a.p.hp == b.p.hp
+    assert a.rng == b.rng
+}
+
+test "mashing never escapes the yard or breaks a number" {
+    for seed in 1..7u64 {
+        let w = hem.sim.World.new(move hem.sim.yard())
+        for i in 0..14000u64 {
+            w.step(hem.sim.mash(seed, i))
+            assert w.p.pos.x.abs() < 12.2 && w.p.pos.z > -6.2 && w.p.pos.z < 42.2
+            assert w.p.hp >= 0.0 && w.p.hp <= 100.0 && w.p.stam >= -22.0
+            for f in w.foes { assert f.pos.x.abs() < 12.3 && f.pos.z > -6.2 && f.pos.z < 42.3 }
+        }
+    }
+}
+
+test "the lantern answers anywhere its key is shown" {
+    let w = duel(30.0)
+    w.p.pos = w.level.lantern.add(math.Vec3.new(hem.sim.REST_REACH - 0.1, 0.0, 0.0))
+    tap(mut w, hem.sim.B_USE)
+    assert w.p.state == .Rest
+}
+
+test "a sweep spends itself on the first body" {
+    let w = duel(1.6)
+    w.foes.push(hem.sim.villager(0.9, -0.9, std.f32.PI))
+    w.p.form = 1
+    w.p.fold = 1.0
+    for _ in 0..2u64 {
+        tap(mut w, hem.sim.B_HEAVY)
+        run(mut w, 1.3, hem.sim.Input {})
+    }
+    assert w.foes[0].state == .Dead
+    assert w.foes[1].state != .Dead
+    assert w.foes[1].hp < w.foes[1].max_hp
+}
+
+test "blows without breath neither stagger nor win blood back" {
+    let w = duel(1.6)
+    w.p.stam = 5.0
+    w.p.winded = true
+    w.p.hp = 60.0
+    w.p.rally = 90.0
+    w.p.rally_hold = 5.0
+    w.foes[0].state = .Circle
+    w.foes[0].wait = 5.0
+    tap(mut w, hem.sim.B_LIGHT)
+    assert until(mut w, .Hit, 0.6, hem.sim.Input {})
+    assert w.foes[0].state == .Circle
+    assert w.p.hp == 60.0
+}
+
+test "firing right on the glint parries" {
+    for id in 0..4u64 {
+        let w = duel(2.6)
+        provoke(mut w, id)
+        assert until(mut w, .Glint, 1.0, hem.sim.Input {})
+        tap(mut w, hem.sim.B_GUN)
+        assert until(mut w, .Parry, 0.3, hem.sim.Input {})
+    }
+}
+
+test "walking up behind goes unheard, running does not" {
+    let walk = duel(5.0)
+    walk.foes[0].yaw = 0.0
+    walk.foes[0].home_yaw = 0.0
+    run(mut walk, 0.7, hem.sim.Input { my: 1.0 })
+    assert walk.foes[0].state == .Idle
+    let dash = duel(7.0)
+    dash.foes[0].yaw = 0.0
+    dash.foes[0].home_yaw = 0.0
+    assert until(mut dash, .FoeAlert, 0.9, hem.sim.Input { my: 1.0, held: hem.sim.B_RUN })
+}
+
+test "a bullet wakes whoever it reaches" {
+    let w = duel(15.0)
+    tap(mut w, hem.sim.B_GUN)
+    run(mut w, 0.3, hem.sim.Input {})
+    assert w.foes[0].state != .Idle
+    assert w.foes[0].hp < w.foes[0].max_hp
+}
+
+test "the pistol is on its mark when it goes off, wherever the mark stands" {
+    for arm in 1..5u32 {
+        for form in 0..2u32 {
+            // how far round from where the player looks, how far away, and which way the lead was facing
+            for (turn, far, yaw) in [(0.0f32, 8.0f32, 0.0f32), (0.5, 12.0, 0.0), (-0.5, 5.0, 0.0), (0.0, 9.0, 2.6), (0.3, 14.0, -1.6), (2.8, 4.0, 0.0), (0.0, 1.8, 0.0)] {
+                let w = duel(8.0)
+                w.p.arm = arm
+                w.p.form = form
+                w.p.yaw = yaw
+                let look = w.cam.yaw + turn
+                w.foes[0].pos = w.p.pos.add(math.Vec3.new(std.f32.sin(look) * far, 0.0, std.f32.cos(look) * far))
+                run(mut w, 0.5, hem.sim.Input {})
+                tap(mut w, hem.sim.B_GUN)
+                assert until(mut w, .Shot, 0.3, hem.sim.Input {})
+                let g = hem.pose.solve(w.p.anim.cur, hem.pose.lead())[hem.pose.OFFHAND].place(w.p.pos, w.p.yaw, 1.0)
+                let to = w.foes[0].pos.add(math.Vec3.new(0.0, 1.2, 0.0)).sub(g.o).normalize_or_zero()
+                // one degree
+                assert g.y.dot(to) > 0.99985
+            }
+        }
+    }
+}
+
+test "the pistol picks whoever the player is looking at, not whoever is nearest" {
+    let l = hem.sim.yard()
+    l.walls.clear()
+    l.foes = [hem.sim.villager(-4.0, -1.0, 0.0), hem.sim.villager(0.0, 7.0, 0.0)]
+    let w = hem.sim.World.new(move l)
+    w.fade = 0.0
+    tap(mut w, hem.sim.B_GUN)
+    assert w.p.mark == 2
+    run(mut w, 0.7, hem.sim.Input {})
+    // unless the stick says otherwise
+    w.step(hem.sim.Input { mx: 1.0, held: hem.sim.B_GUN })
+    run(mut w, 0.02, hem.sim.Input {})
+    assert w.p.mark == 1
+}
+
+test "more of them walk on later nights" {
+    let w = hem.sim.World.new(move hem.sim.yard())
+    let first = w.foes.len()
+    w.night = 1
+    w.muster()
+    assert w.foes.len() > first
+    assert w.foes[0].hp > 110.0
+}
+
+test "a death or a shot wakes those standing near" {
+    for shot in [true, false] {
+        let w = duel(if shot { 7.0 } else { 1.6 })
+        let at = w.foes[0].pos
+        w.foes[0].yaw = 0.0
+        w.foes[0].home_yaw = 0.0
+        let friend = hem.sim.villager(at.x + 4.0, at.z + 5.0, 0.0)
+        w.foes.push(friend)
+        if !shot { w.foes[0].hp = 1.0 }
+        tap(mut w, if shot { hem.sim.B_GUN } else { hem.sim.B_LIGHT })
+        run(mut w, 0.5, hem.sim.Input {})
+        assert w.foes[1].state != .Idle
+    }
+}
+
+test "a corner never hides the hunter from the locked view" {
+    // the spot by the court's entrance where a tester lost sight of themselves
+    let w = hem.sim.World.new(move hem.sim.yard())
+    w.fade = 0.0
+    w.p.pos = math.Vec3.new(4.16, 0.0, 18.80)
+    w.foes = [hem.sim.villager(0.5, 21.0, 0.0)]
+    w.foes[0].hp = 9000.0
+    w.p.iframes = 99.0
+    w.cam.yaw = hem.sim.yaw_of(w.foes[0].pos.sub(w.p.pos))
+    tap(mut w, hem.sim.B_LOCK)
+    run(mut w, 1.0, hem.sim.Input {})
+    let (eye, _) = w.view(0.0)
+    assert w.level.sees(w.p.pos.add(math.Vec3.new(0.0, 1.45, 0.0)), eye)
+}
+
+/// Holds a direction, dodges, and reports (metres covered, slowest speed from the landing on).
+priv fn spring(mut w: hem.sim.World, mx: f32, my: f32) -> (f32, f32) {
+    let at = w.p.pos
+    let slow: f32 = 100.0
+    w.step(hem.sim.Input { held: hem.sim.B_DODGE, mx, my })
+    while w.p.state == .Dodge { w.step(hem.sim.Input { mx, my }) }
+    let far = hem.sim.flat(w.p.pos.sub(at)).length()
+    for _ in 0..30u64 {
+        w.step(hem.sim.Input { mx, my })
+        slow = std.f32.min(slow, w.p.vel.length())
+    }
+    (far, slow)
+}
+
+test "a dodge flows into a jog without stalling" {
+    let w = duel(16.0)
+    let (far, slow) = spring(mut w, 1.0, 0.0)
+    let _ = dbg("dodge: $far m, slowest after $slow m/s")
+    assert far > 3.1 && far < 3.8
+    assert slow > 3.4
+}
+
+test "a sidestep round a locked foe ends within reach of it" {
+    for side in [-1.0f32, 1.0] {
+        let w = duel(2.2)
+        tap(mut w, hem.sim.B_LOCK)
+        w.foes[0].state = .Stagger
+        w.step(hem.sim.Input { held: hem.sim.B_DODGE, mx: side })
+        while w.p.state == .Dodge { w.step(hem.sim.Input { mx: side }) }
+        let gap = hem.sim.flat(w.foes[0].pos.sub(w.p.pos)).length()
+        let _ = dbg("sidestep $side: $gap m from the foe")
+        assert gap < 3.1
+    }
+}
+
+test "a direction pressed just after the dodge button is obeyed" {
+    let w = duel(16.0)
+    let at = w.p.pos
+    w.step(hem.sim.Input { held: hem.sim.B_DODGE })
+    run(mut w, 0.03, hem.sim.Input {})
+    run(mut w, 0.33, hem.sim.Input { mx: 1.0 })
+    let d = w.p.pos.sub(at)
+    assert d.dot(hem.sim.right(w.cam.yaw)) > 2.5
+}
+
+test "a dodge pressed at any point of any swing comes out" {
+    for (form, button) in [(0u32, hem.sim.B_LIGHT), (0u32, hem.sim.B_HEAVY), (1u32, hem.sim.B_LIGHT), (1u32, hem.sim.B_HEAVY)] {
+        for k in 1..13u64 {
+            let w = duel(16.0)
+            w.p.form = form
+            tap(mut w, button)
+            run(mut w, 0.05 * k.to_f32(), hem.sim.Input {})
+            w.step(hem.sim.Input { held: hem.sim.B_DODGE })
+            assert w.p.state == .Dodge || until(mut w, .Dodge, 0.45, hem.sim.Input {})
+        }
+    }
+}
+
+/// Everything that happened this tick but footfalls: a lead takes longer strides, so theirs land at other times.
+fn loud(w: hem.sim.World) -> u64 {
+    let n: u64 = 0
+    for e in w.events { if e.kind != .Step { n += 1 } }
+    n
+}
+
+test "the new way of moving changes no blow, path or wound" {
+    let a = hem.sim.World.new(hem.sim.yard())
+    let b = hem.sim.World.new(hem.sim.yard())
+    a.p.flair = true
+    b.p.flair = false
+    // which weapon it is makes no difference either
+    a.p.arm = 3
+    for t in 0..7200u64 {
+        a.step(hem.sim.mash(11, t))
+        b.step(hem.sim.mash(11, t))
+        assert a.p.pos == b.p.pos
+        assert a.p.hp == b.p.hp
+        assert a.p.state == b.p.state
+        assert loud(a) == loud(b)
+        for i in 0..a.foes.len() { assert a.foes[i].hp == b.foes[i].hp }
+    }
+    assert a.kills == b.kills
+}
+
+/// How far feet that are on the ground slide, in metres a second, and the biggest jump of the hips in one tick.
+fn footing(ticks: u64, kind: u32) -> (f32, f32) {
+    let w = hem.sim.World.new(hem.sim.yard())
+    let build = hem.pose.lead()
+    let was: Option<([hem.pose.Bone; 18], hem.sim.PState)> = .None
+    let slid: f32 = 0.0
+    let stood: f32 = 1.0
+    let jump: f32 = 0.0
+    for t in 0..ticks {
+        let before = w.p.pos
+        let inp = match kind {
+            0 => hem.sim.Input { my: 1.0 }
+            1 => hem.sim.Input { my: 1.0, held: hem.sim.B_RUN }
+            _ => hem.sim.mash(5, t)
+        }
+        w.step(inp)
+        let k = hem.pose.solve(w.p.anim.cur, build)
+        for i in 0..18u64 { k[i] = k[i].place(w.p.pos, w.p.yaw, 1.0) }
+        let calm = w.p.state == .Attack || w.p.state == .Free
+        if was is .Some(o) && calm && o.1 == w.p.state && w.p.pos.sub(before).length() < 0.2 && t > 60 {
+            for f in [hem.pose.FOOT_R, hem.pose.FOOT_L] {
+                let down = k[f].o.y - w.p.pos.y < 0.10 && o.0[f].o.y - before.y < 0.10
+                // a masher turns the stick round thirteen times a second, so for it only blows are judged
+                if down && (kind < 2 || w.p.state == .Attack) {
+                    stood += 1.0
+                    slid += math.Vec3.new(k[f].o.x - o.0[f].o.x, 0.0, k[f].o.z - o.0[f].o.z).length()
+                }
+            }
+            jump = std.f32.max(jump, k[hem.pose.PELVIS].o.sub(w.p.pos).sub(o.0[hem.pose.PELVIS].o.sub(before)).length())
+        }
+        was = .Some((k, w.p.state))
+    }
+    (slid / stood * 120.0, jump)
+}
+
+test "feet do not slide at a jog or a run" {
+    for kind in 0..2u32 {
+        let (slide, _) = footing(400, kind)
+        assert slide < 0.01
+    }
+}
+test "blows are struck off planted feet and the body never jumps" {
+    let (slide, jump) = footing(14400, 2)
+    assert slide < 0.30
+    // the leaping chop drops the hips 34 cm in 0.07 s on purpose, up to 0.0655 a tick when it follows another
+    // blow closely; anything quicker is a snap
+    assert jump < 0.067
+}
+
+/// The fastest a weapon turns in one tick, about its length and end over end, in radians.
+fn handling(arm: u32, ticks: u64) -> (f32, f32) {
+    let w = hem.sim.World.new(hem.sim.yard())
+    w.p.arm = arm
+    let was: Option<(hem.pose.Bone, hem.sim.PState)> = .None
+    let roll: f32 = 0.0
+    let sweep: f32 = 0.0
+    for t in 0..ticks {
+        w.step(hem.sim.mash(5, t))
+        let k = hem.pose.solve(w.p.anim.cur, hem.pose.lead())[hem.pose.WEAPON].place(w.p.pos, w.p.yaw, 1.0)
+        // knocked flat, all bets are off
+        let calm = w.p.state == .Attack || w.p.state == .Free || w.p.state == .Dodge
+        // waking at the lantern is a cut, not a movement
+        if was is .Some(o) && calm && t > 60 && o.1 != .Dead && o.1 != .Down {
+            sweep = std.f32.max(sweep, std.f32.acos(std.f32.min(1.0, o.0.y.dot(k.y))))
+            // how far the edge turned beyond what the swing carried it
+            let x = o.0.x.sub(o.0.y.add(k.y).scale(o.0.x.dot(k.y) / (1.0 + o.0.y.dot(k.y))))
+            roll = std.f32.max(roll, std.f32.acos(std.f32.max(-1.0, std.f32.min(1.0, x.dot(k.x)))))
+        }
+        was = .Some((k, w.p.state))
+    }
+    (roll, sweep)
+}
+test "no weapon flips over in the hand" {
+    for arm in 1..5u32 {
+        let (roll, sweep) = handling(arm, 7200)
+        // the quickest cut turns 0.61. A masher who breaks off one thing for another has a tenth of a second to
+        // gather the weapon across the body, which takes up to 0.84, with 0.49 of roll. A flip is near 3.
+        assert roll < 0.55
+        assert sweep < 0.90
+    }
+}
+
+test "the fist holds the handle and the wrist holds the fist" {
+    let w = hem.sim.World.new(hem.sim.yard())
+    for t in 0..3600u64 {
+        w.step(hem.sim.mash(5, t))
+        let k = hem.pose.solve(w.p.anim.cur, hem.pose.lead())
+        assert k[hem.pose.HAND_R].o.sub(k[hem.pose.WEAPON].o).length() < 0.001
+        let wrist = k[hem.pose.FARM_R].o.add(k[hem.pose.FARM_R].y.scale(k[hem.pose.FARM_R].len))
+        assert (k[hem.pose.HAND_R].o.sub(wrist).length() - 0.080).abs() < 0.001
+    }
+}

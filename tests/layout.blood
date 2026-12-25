@@ -1,0 +1,15 @@
+/// SDL reads these structs by byte offset. The numbers are C's own `sizeof` from SDL 3.4's headers.
+namespace hem.tests
+
+test "native structs are the size SDL expects" {
+    assert std.mem.size_of<hem.sdl.PipelineInfo>() == 168
+    assert std.mem.size_of<hem.sdl.ColorTarget>() == 64
+    assert std.mem.size_of<hem.sdl.DepthTarget>() == 32
+    assert std.mem.size_of<hem.sdl.SamplerInfo>() == 52
+    assert std.mem.size_of<hem.sdl.TextureInfo>() == 36
+    assert std.mem.size_of<hem.sdl.ShaderInfo>() == 56
+    assert std.mem.size_of<hem.sdl.ColorDesc>() == 36
+    assert std.mem.size_of<hem.sdl.TexRegion>() == 40
+    assert std.mem.size_of<hem.sdl.TexTransfer>() == 24
+    assert std.mem.size_of<hem.sdl.Viewport>() == 24
+}

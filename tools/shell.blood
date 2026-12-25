@@ -1,0 +1,66 @@
+/// What the tools share: running programs and saying what went wrong.
+namespace hem.shell
+
+/// Why a tool gave up, in words for whoever ran it.
+pub struct Stop { pub why: str }
+
+pub fn stop(why: str) -> Stop { Stop { why: why.clone() } }
+
+pub fn command(program: str, args: [str]) -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+pub fn ended_well(o: std.sys.Output) -> bool {
+    match o.status {
+        .Code(c) => c == 0
+        _ => false
+    }
+}
+
+/// Runs a program quietly and returns what it printed.
+pub fn run(program: str, args: [str]) -> str needs { std.sys.Process } fails { Stop } {
+    let o = try { std.sys.Process.run_status(command(program, args))? } catch { _ => fail stop("$program could not be started. Is it installed?") }
+    if !ended_well(o) { fail stop("$program: ${if o.stderr.len() > 0 { o.stderr.clone() } else { o.stdout.clone() }}") }
+    o.stdout.clone()
+}
+
+/// Runs a program that talks to the terminal itself, and returns its exit status.
+pub fn hand_over(program: str, args: [str]) -> u8 needs { std.sys.Process } fails { Stop } {
+    let c = command(program, args)
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let o = try { std.sys.Process.run_status(c)? } catch { _ => fail stop("$program could not be started") }
+    match o.status {
+        .Code(code) => code
+        _ => 1
+    }
+}
+
+
+pub fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail stop("cannot read $path") }
+}
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.write_text(path, text)? } catch { _ => fail stop("cannot write $path") }
+}
+pub fn copy(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
+    try { let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})? } catch { _ => fail stop("cannot copy $from to $to") }
+}
+pub fn folder(path: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { _ => fail stop("cannot make $path") }
+}
+/// The names in a folder, in order.
+pub fn names(path: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let all = try { std.sys.Fs.list(path)? } catch { _ => fail stop("cannot look in $path") }
+    let v: Vec<str> = [e.name.clone() for e in all]
+    v.sort()
+    v
+}
+/// The tools work on the project they are run from.
+pub fn at_home() needs { std.sys.Fs } fails { Stop } {
+    if !there("src/platform/sdl.blood") { fail stop("run this from the project's own folder") }
+}
